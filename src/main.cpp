@@ -3,6 +3,7 @@
 #include "engine/desktop_hook.h"
 #include "engine/frame_extractor.h"
 #include "engine/media_engine.h"
+#include "engine/mp4_defragmenter.h"
 #include "service/service_main.h"
 #include "ui/gui_window.h"
 #include "ui/tray_icon.h"
@@ -64,6 +65,7 @@ struct VeloDeskApp {
     bool trimmedAfterReady = false;
     bool trimmedAfterAttach = false;
     int attachPollTicks = 0;
+    int backgroundTrimTicks = 0;
     std::unordered_set<std::wstring> missingWallpaperIds;
 };
 
@@ -413,9 +415,10 @@ void ProcessDroppedOrPickedInputs(VeloDeskApp& app, const std::vector<std::wstri
     app.gui.SetNotice(L"\u0110ang n\u1ea1p h\u00ecnh n\u1ec1n v\u00e0 t\u1ea1o \u1ea3nh xem tr\u01b0\u1edbc...");
 
     const std::filesystem::path libraryDir = velodesk::ConfigManager::GetLibraryDir();
+    const std::filesystem::path mediaDir = velodesk::ConfigManager::GetMediaDir();
     HWND ctrlHwnd = app.controlHwnd;
 
-    std::thread([rawPaths, libraryDir, ctrlHwnd]() {
+    std::thread([rawPaths, libraryDir, mediaDir, ctrlHwnd]() {
         // Prioritize still photos (.heic/.jpg/.jpeg) before videos (.mov/.mp4) so dropping a
         // Live Photo pair together preserves its LIVE metadata rather than treating .mov standalone.
         std::vector<std::filesystem::path> ordered;
@@ -462,10 +465,28 @@ void ProcessDroppedOrPickedInputs(VeloDeskApp& app, const std::vector<std::wstri
                 continue;
             }
 
+            // Losslessly convert fragmented DASH MP4s (e.g. ftypdash / moof+mdat) into standard
+            // non-fragmented MP4s inside %LocalAppData%\VeloDesk\media\ so Windows Media Foundation
+            // can extract frames and loop playback directly at 0ms boot.
+            std::filesystem::path effectiveVideo = resolvedVideo;
+            const std::wstring vExt = LowerExt(resolvedVideo);
+            if ((vExt == L".mp4" || vExt == L".mov" || vExt == L".m4v") &&
+                velodesk::IsFragmentedMp4(resolvedVideo.wstring())) {
+                const std::filesystem::path defragPath = mediaDir / (id + L".mp4");
+                std::wstring defragErr;
+                if (!velodesk::DefragmentMp4Lossless(resolvedVideo.wstring(), defragPath.wstring(), &defragErr)) {
+                    if (payload->firstError.empty()) {
+                        payload->firstError = std::move(defragErr);
+                    }
+                    continue;
+                }
+                effectiveVideo = defragPath;
+            }
+
             const std::filesystem::path thumbPath = libraryDir / (id + L".jpg");
             std::wstring err;
             if (!velodesk::ExtractWallpaperPreviewToJpeg(
-                    resolvedStill.wstring(), resolvedVideo.wstring(), thumbPath.wstring(), 320, 0.86f, &err)) {
+                    resolvedStill.wstring(), effectiveVideo.wstring(), thumbPath.wstring(), 320, 0.86f, &err)) {
                 if (payload->firstError.empty()) {
                     payload->firstError = std::move(err);
                 }
@@ -475,7 +496,7 @@ void ProcessDroppedOrPickedInputs(VeloDeskApp& app, const std::vector<std::wstri
             velodesk::WallpaperItem item;
             item.id = id;
             item.name = resolvedVideo.stem().wstring();
-            item.videoPath = resolvedVideo.wstring();
+            item.videoPath = effectiveVideo.wstring();
             item.stillImagePath = resolvedStill.wstring();
             item.thumbPath = thumbPath.wstring();
             item.isLivePhoto = isLivePhoto;
@@ -507,6 +528,9 @@ void DeleteWallpaperFromLibrary(VeloDeskApp& app, const std::wstring& id) {
         std::filesystem::remove(it->thumbPath, ec);
     }
 
+    const std::wstring managedVideoToDelete =
+        velodesk::ConfigManager::IsPathInsideMediaDir(it->videoPath) ? it->videoPath : std::wstring{};
+
     app.missingWallpaperIds.erase(id);
     const bool wasActive = (app.config.activeId == id);
     app.config.library.erase(it);
@@ -520,6 +544,9 @@ void DeleteWallpaperFromLibrary(VeloDeskApp& app, const std::wstring& id) {
             ActivateWallpaperItem(
                 app,
                 nextValid != app.config.library.end() ? *nextValid : app.config.library.front());
+            if (!managedVideoToDelete.empty()) {
+                std::filesystem::remove(managedVideoToDelete, ec);
+            }
             return;
         }
         app.config.activeId.clear();
@@ -530,6 +557,11 @@ void DeleteWallpaperFromLibrary(VeloDeskApp& app, const std::wstring& id) {
         if (app.engineInitialized) {
             app.player.ClearSource();
         }
+    }
+
+    if (!managedVideoToDelete.empty()) {
+        std::error_code ec;
+        std::filesystem::remove(managedVideoToDelete, ec);
     }
 
     velodesk::ConfigManager::Save(app.config);
@@ -608,6 +640,14 @@ void RunHealthAndPowerChecks(VeloDeskApp& app) {
         if (!app.trimmedAfterAttach && app.surfaceInfo.attached && app.player.IsReady()) {
             app.trimmedAfterAttach = true;
             velodesk::TrimProcessWorkingSet();
+        }
+        if (!app.gui.IsVisible()) {
+            if (++app.backgroundTrimTicks >= 60) {
+                app.backgroundTrimTicks = 0;
+                velodesk::TrimProcessWorkingSet();
+            }
+        } else {
+            app.backgroundTrimTicks = 0;
         }
     }
 

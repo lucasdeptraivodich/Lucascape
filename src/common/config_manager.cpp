@@ -433,12 +433,36 @@ std::filesystem::path ConfigManager::GetLibraryDir() {
     return GetDataDir() / L"library";
 }
 
+std::filesystem::path ConfigManager::GetMediaDir() {
+    return GetDataDir() / L"media";
+}
+
 std::filesystem::path ConfigManager::GetCachedWallpaperPath() {
     return GetDataDir() / L"cached_first_frame.jpg";
 }
 
 std::filesystem::path ConfigManager::GetConfigPath() {
     return GetDataDir() / L"config.json";
+}
+
+bool ConfigManager::IsPathInsideMediaDir(const std::wstring& path) {
+    if (path.empty()) {
+        return false;
+    }
+    std::error_code ec;
+    std::wstring mediaRoot = std::filesystem::absolute(GetMediaDir(), ec).lexically_normal().wstring();
+    std::wstring target = std::filesystem::absolute(std::filesystem::path(path), ec).lexically_normal().wstring();
+    while (!mediaRoot.empty() && (mediaRoot.back() == L'\\' || mediaRoot.back() == L'/')) {
+        mediaRoot.pop_back();
+    }
+    if (mediaRoot.empty() || target.size() <= mediaRoot.size()) {
+        return false;
+    }
+    if (::_wcsnicmp(target.c_str(), mediaRoot.c_str(), mediaRoot.size()) != 0) {
+        return false;
+    }
+    const wchar_t sep = target[mediaRoot.size()];
+    return sep == L'\\' || sep == L'/';
 }
 
 std::wstring ConfigManager::MakeWallpaperId(const std::wstring& videoPath) {

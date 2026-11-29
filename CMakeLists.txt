@@ -49,6 +49,8 @@ add_executable(VeloDesk WIN32
     src/engine/media_engine.cpp
     src/engine/frame_extractor.h
     src/engine/frame_extractor.cpp
+    src/engine/mp4_defragmenter.h
+    src/engine/mp4_defragmenter.cpp
     src/ui/gui_window.h
     src/ui/gui_window.cpp
     src/ui/tray_icon.h

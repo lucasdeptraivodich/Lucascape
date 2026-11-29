@@ -40,8 +40,10 @@ class ConfigManager final {
 public:
     [[nodiscard]] static std::filesystem::path GetDataDir();
     [[nodiscard]] static std::filesystem::path GetLibraryDir();
+    [[nodiscard]] static std::filesystem::path GetMediaDir();
     [[nodiscard]] static std::filesystem::path GetCachedWallpaperPath();
     [[nodiscard]] static std::filesystem::path GetConfigPath();
+    [[nodiscard]] static bool IsPathInsideMediaDir(const std::wstring& path);
 
     /**
      * @brief Generates a stable unique identifier for a resolved video file path.
