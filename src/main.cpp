@@ -47,6 +47,7 @@ struct ImportBatchResultPayload {
 struct VeloDeskApp {
     HINSTANCE hInstance = nullptr;
     HWND controlHwnd = nullptr;
+    UINT taskbarCreatedMsg = 0;
 
     velodesk::AppConfig config;
     velodesk::DesktopHook desktopHook;
@@ -617,6 +618,7 @@ void ToggleInstantBootService(VeloDeskApp& app) {
 }
 
 void RunHealthAndPowerChecks(VeloDeskApp& app) {
+    app.tray.EnsureCreated(false);
     if (app.engineInitialized && !app.config.activeVideoPath.empty() && !app.activeFileMissing) {
         if (!app.surfaceInfo.wallpaperHwnd || !::IsWindow(app.surfaceInfo.wallpaperHwnd)) {
             app.player.Shutdown();
@@ -685,12 +687,17 @@ LRESULT CALLBACK ControlWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         app->tray.HandleMessage(wParam, lParam);
         return 0;
     }
+    if (app->taskbarCreatedMsg != 0 && msg == app->taskbarCreatedMsg) {
+        app->tray.EnsureCreated(/*forceReadd=*/true);
+        return 0;
+    }
 
     switch (msg) {
         case WM_TIMER:
             if (wParam == kAttachTimerId) {
                 if (app->desktopHook.TryAttachToDesktop(app->surfaceInfo)) {
                     ::KillTimer(hwnd, kAttachTimerId);
+                    app->tray.EnsureCreated(false);
                     UpdateEffectivePlayback(*app);
                     app->gui.Refresh();
                 } else if (++app->attachPollTicks == 2000) {
@@ -897,6 +904,11 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*lp
         return 1;
     }
 
+    app.taskbarCreatedMsg = ::RegisterWindowMessageW(L"TaskbarCreated");
+    if (app.taskbarCreatedMsg != 0) {
+        ::ChangeWindowMessageFilterEx(app.controlHwnd, app.taskbarCreatedMsg, MSGFLT_ALLOW, nullptr);
+    }
+    ::ChangeWindowMessageFilterEx(app.controlHwnd, velodesk::WM_VELODESK_SHOW_GUI, MSGFLT_ALLOW, nullptr);
     ::WTSRegisterSessionNotification(app.controlHwnd, NOTIFY_FOR_THIS_SESSION);
 
     // 3. Strict Fast-Path: read pre-resolved activeVideoPath directly, pre-warm GPU, and attach via 5ms loop.

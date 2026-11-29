@@ -29,14 +29,19 @@ public:
     TrayIcon& operator=(const TrayIcon&) = delete;
 
     bool Create(HWND ownerHwnd, HINSTANCE hInstance, TrayCallbacks callbacks);
+    bool EnsureCreated(bool forceReadd = false);
+    [[nodiscard]] bool IsCreated() const noexcept { return created_; }
     void Destroy();
     void UpdateTooltip(const wchar_t* text);
     void HandleMessage(WPARAM wParam, LPARAM lParam);
 
 private:
+    void EnsureIconLoaded();
     void ShowContextMenu();
 
     HWND ownerHwnd_ = nullptr;
+    HINSTANCE hInstance_ = nullptr;
+    HWND lastShellTrayHwnd_ = nullptr;
     HICON trayIconHandle_ = nullptr;
     TrayCallbacks callbacks_;
     bool created_ = false;

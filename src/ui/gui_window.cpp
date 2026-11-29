@@ -447,11 +447,11 @@ const GuiWindow::ThumbEntry* GuiWindow::GetOrLoadThumbnail(const std::wstring& i
 
 void GuiWindow::ComputeLayout(const AppConfig& cfg) {
     const float pad = 24.0f;
-    const float headerH = 74.0f;
-    const float dockH = 114.0f;
+    const float headerH = 60.0f;
+    const float dockH = 110.0f;
 
-    addBtnRect_ = D2D1::RectF(dipWidth_ - pad - 166.0f, 16.0f, dipWidth_ - pad, 54.0f);
-    galleryAreaRect_ = D2D1::RectF(pad, headerH + 6.0f, dipWidth_ - pad, std::max(headerH + 140.0f, dipHeight_ - dockH - 10.0f));
+    addBtnRect_ = D2D1::RectF(dipWidth_ - pad - 166.0f, 13.0f, dipWidth_ - pad, 49.0f);
+    galleryAreaRect_ = D2D1::RectF(pad, headerH + 2.0f, dipWidth_ - pad, std::max(headerH + 140.0f, dipHeight_ - dockH - 8.0f));
     dockRect_ = D2D1::RectF(0.0f, dipHeight_ - dockH, dipWidth_, dipHeight_);
 
     cards_.clear();
@@ -460,7 +460,7 @@ void GuiWindow::ComputeLayout(const AppConfig& cfg) {
     const int cols = std::max(2, static_cast<int>(std::floor((areaW + gap) / (230.0f + gap))));
     const float cardW = (areaW - gap * static_cast<float>(cols - 1)) / static_cast<float>(cols);
     const float thumbH = std::round(cardW * 9.0f / 16.0f);
-    const float cardH = thumbH + 38.0f;
+    const float cardH = thumbH + 34.0f;
 
     const int cardCount = static_cast<int>(cfg.library.size());
     hasDropSlot_ = (cardCount > 0);
@@ -480,7 +480,7 @@ void GuiWindow::ComputeLayout(const AppConfig& cfg) {
         CardLayout cl;
         cl.cardRect = D2D1::RectF(x, y, x + cardW, y + cardH);
         cl.thumbRect = D2D1::RectF(x + 6.0f, y + 6.0f, x + cardW - 6.0f, y + 6.0f + thumbH - 6.0f);
-        cl.labelRect = D2D1::RectF(x + 10.0f, y + thumbH + 4.0f, x + cardW - 10.0f, y + cardH - 6.0f);
+        cl.labelRect = D2D1::RectF(x + 10.0f, y + thumbH + 3.0f, x + cardW - 10.0f, y + cardH - 5.0f);
         cl.deleteRect = D2D1::RectF(x + cardW - 32.0f, y + 12.0f, x + cardW - 10.0f, y + 34.0f);
 
         const auto& src = cfg.library[static_cast<size_t>(i)];
@@ -508,7 +508,7 @@ void GuiWindow::ComputeLayout(const AppConfig& cfg) {
     const float rowGap = 10.0f;
     const float colW = (dipWidth_ - pad * 2.0f - colGap) * 0.5f;
     const float rowH = 38.0f;
-    const float topY = dockRect_.top + 14.0f;
+    const float topY = dockRect_.top + 12.0f;
     const float botY = topY + rowH + rowGap;
 
     toggleBootRect_ = D2D1::RectF(pad, topY, pad + colW, topY + rowH);
@@ -567,29 +567,7 @@ void GuiWindow::Render() {
     brush_->SetColor(HexColor(0xF8FAFC));
     renderTarget_->DrawTextW(
         kTitle.data(), static_cast<UINT32>(kTitle.size()),
-        titleFormat_.Get(), D2D1::RectF(pad, 12.0f, 145.0f, 44.0f), brush_.Get());
-
-    if (!noticeText_.empty()) {
-        const D2D1_RECT_F noticeRect = D2D1::RectF(pad, 45.0f, addBtnRect_.left - 16.0f, 69.0f);
-        brush_->SetColor(HexColor(kColorCyan, 0.14f));
-        renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(noticeRect, 8.0f, 8.0f), brush_.Get());
-        brush_->SetColor(HexColor(kColorCyan, 0.55f));
-        renderTarget_->DrawRoundedRectangle(D2D1::RoundedRect(noticeRect, 8.0f, 8.0f), brush_.Get(), 1.0f);
-        brush_->SetColor(HexColor(kColorCyanText));
-        renderTarget_->DrawTextW(
-            noticeText_.c_str(),
-            static_cast<UINT32>(noticeText_.size()),
-            subtitleFormat_.Get(),
-            D2D1::RectF(noticeRect.left + 10.0f, noticeRect.top, noticeRect.right - 10.0f, noticeRect.bottom),
-            brush_.Get());
-    } else {
-        constexpr std::wstring_view kSubtitle =
-            L"K\u00e9o-th\u1ea3 video (.mp4, .mov) ho\u1eb7c Live Photo (.heic/.jpg + .mov) v\u00e0o \u0111\u00e2y";
-        brush_->SetColor(HexColor(0x94A3B8));
-        renderTarget_->DrawTextW(
-            kSubtitle.data(), static_cast<UINT32>(kSubtitle.size()),
-            subtitleFormat_.Get(), D2D1::RectF(pad, 46.0f, addBtnRect_.left - 16.0f, 66.0f), brush_.Get());
-    }
+        titleFormat_.Get(), D2D1::RectF(pad, 13.0f, 145.0f, 49.0f), brush_.Get());
 
     const wchar_t* badgeText = L"CH\u1edc PH\u00c1T";
     uint32_t badgeHex = 0x64748B;
@@ -622,16 +600,33 @@ void GuiWindow::Render() {
         badgeHex = 0x38BDF8;
     }
 
-    const D2D1_RECT_F statusPill = D2D1::RectF(138.0f, 17.0f, 294.0f, 39.0f);
+    const D2D1_RECT_F statusPill = D2D1::RectF(140.0f, 20.0f, 296.0f, 42.0f);
     brush_->SetColor(HexColor(badgeHex, 0.16f));
     renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(statusPill, 11.0f, 11.0f), brush_.Get());
     brush_->SetColor(HexColor(badgeHex, 0.70f));
     renderTarget_->DrawRoundedRectangle(D2D1::RoundedRect(statusPill, 11.0f, 11.0f), brush_.Get(), 1.0f);
     brush_->SetColor(HexColor(badgeHex));
-    renderTarget_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(statusPill.left + 14.0f, 28.0f), 3.5f, 3.5f), brush_.Get());
+    renderTarget_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(statusPill.left + 14.0f, 31.0f), 3.5f, 3.5f), brush_.Get());
     const D2D1_RECT_F pillTextRect = D2D1::RectF(statusPill.left + 16.0f, statusPill.top, statusPill.right - 6.0f, statusPill.bottom);
     brush_->SetColor(HexColor(badgeHex == kColorCyan ? kColorCyanText : badgeHex));
     renderTarget_->DrawTextW(badgeText, static_cast<UINT32>(::wcslen(badgeText)), badgeFormat_.Get(), pillTextRect, brush_.Get());
+
+    if (!noticeText_.empty()) {
+        const D2D1_RECT_F noticeRect = D2D1::RectF(statusPill.right + 12.0f, 17.0f, addBtnRect_.left - 14.0f, 45.0f);
+        if (noticeRect.right > noticeRect.left + 80.0f) {
+            brush_->SetColor(HexColor(kColorCyan, 0.14f));
+            renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(noticeRect, 9.0f, 9.0f), brush_.Get());
+            brush_->SetColor(HexColor(kColorCyan, 0.55f));
+            renderTarget_->DrawRoundedRectangle(D2D1::RoundedRect(noticeRect, 9.0f, 9.0f), brush_.Get(), 1.0f);
+            brush_->SetColor(HexColor(kColorCyanText));
+            renderTarget_->DrawTextW(
+                noticeText_.c_str(),
+                static_cast<UINT32>(noticeText_.size()),
+                subtitleFormat_.Get(),
+                D2D1::RectF(noticeRect.left + 10.0f, noticeRect.top, noticeRect.right - 10.0f, noticeRect.bottom),
+                brush_.Get());
+        }
+    }
 
     const bool addHovered = (hoverTarget_ == HitTarget::AddBtn);
     brush_->SetColor(HexColor(addHovered ? kColorCyanHover : kColorCyan));
@@ -658,7 +653,7 @@ void GuiWindow::Render() {
             D2D1::RoundedRect(dropRect, 14.0f, 14.0f), brush_.Get(), 1.5f, dashedStroke_.Get());
         brush_->SetColor(HexColor(0x94A3B8));
         constexpr std::wstring_view kEmpty =
-            L"Th\u01b0 vi\u1ec7n VeloDesk \u0111ang tr\u1ed1ng.\nK\u00e9o-th\u1ea3 file .mp4, .mov ho\u1eb7c Live Photo (.heic/.jpg + .mov) v\u00e0o \u0111\u00e2y, ho\u1eb7c b\u1ea5m \"+ Th\u00eam h\u00ecnh n\u1ec1n\".";
+            L"Th\u01b0 vi\u1ec7n VeloDesk \u0111ang tr\u1ed1ng.\nB\u1ea5m \"+ Th\u00eam h\u00ecnh n\u1ec1n\" \u0111\u1ec3 ch\u1ecdn video ho\u1eb7c Live Photo.";
         renderTarget_->DrawTextW(
             kEmpty.data(), static_cast<UINT32>(kEmpty.size()),
             smallFormat_.Get(), dropRect, brush_.Get());
@@ -795,7 +790,7 @@ void GuiWindow::Render() {
                 dropSlotRect_.left + 12.0f, cy + 24.0f,
                 dropSlotRect_.right - 12.0f, dropSlotRect_.bottom - 12.0f);
             brush_->SetColor(HexColor(slotHovered ? 0xE2E8F0 : 0x94A3B8));
-            constexpr std::wstring_view kDropText = L"Th\u00eam / K\u00e9o-th\u1ea3 video v\u00e0o \u0111\u00e2y";
+            constexpr std::wstring_view kDropText = L"Th\u00eam h\u00ecnh n\u1ec1n";
             renderTarget_->DrawTextW(
                 kDropText.data(), static_cast<UINT32>(kDropText.size()),
                 smallFormat_.Get(), slotLabelRect, brush_.Get());

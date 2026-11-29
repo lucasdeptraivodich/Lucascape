@@ -23,21 +23,45 @@ TrayIcon::~TrayIcon() {
     Destroy();
 }
 
-bool TrayIcon::Create(HWND ownerHwnd, HINSTANCE hInstance, TrayCallbacks callbacks) {
-    Destroy();
-    ownerHwnd_ = ownerHwnd;
-    callbacks_ = std::move(callbacks);
-
+void TrayIcon::EnsureIconLoaded() {
+    if (trayIconHandle_ || !hInstance_) {
+        return;
+    }
     trayIconHandle_ = static_cast<HICON>(::LoadImageW(
-        hInstance,
+        hInstance_,
         MAKEINTRESOURCEW(IDI_APP_ICON),
         IMAGE_ICON,
         ::GetSystemMetrics(SM_CXSMICON),
         ::GetSystemMetrics(SM_CYSMICON),
         LR_DEFAULTCOLOR));
     if (!trayIconHandle_) {
-        trayIconHandle_ = ::LoadIconW(hInstance, MAKEINTRESOURCEW(IDI_APP_ICON));
+        trayIconHandle_ = ::LoadIconW(hInstance_, MAKEINTRESOURCEW(IDI_APP_ICON));
     }
+}
+
+bool TrayIcon::Create(HWND ownerHwnd, HINSTANCE hInstance, TrayCallbacks callbacks) {
+    Destroy();
+    ownerHwnd_ = ownerHwnd;
+    hInstance_ = hInstance;
+    callbacks_ = std::move(callbacks);
+    return EnsureCreated(/*forceReadd=*/true);
+}
+
+bool TrayIcon::EnsureCreated(bool forceReadd) {
+    if (!ownerHwnd_ || !hInstance_) {
+        return false;
+    }
+
+    HWND shellTray = ::FindWindowW(L"Shell_TrayWnd", nullptr);
+    if (shellTray && shellTray != lastShellTrayHwnd_) {
+        forceReadd = true;
+    }
+
+    if (created_ && !forceReadd) {
+        return true;
+    }
+
+    EnsureIconLoaded();
 
     NOTIFYICONDATAW nid{};
     nid.cbSize = sizeof(nid);
@@ -48,7 +72,20 @@ bool TrayIcon::Create(HWND ownerHwnd, HINSTANCE hInstance, TrayCallbacks callbac
     nid.hIcon = trayIconHandle_ ? trayIconHandle_ : ::LoadIconW(nullptr, IDI_APPLICATION);
     ::wcscpy_s(nid.szTip, L"VeloDesk - H\u00ecnh n\u1ec1n \u0111\u1ed9ng");
 
+    if (created_) {
+        if (::Shell_NotifyIconW(NIM_MODIFY, &nid) != FALSE) {
+            if (shellTray) {
+                lastShellTrayHwnd_ = shellTray;
+            }
+            return true;
+        }
+        created_ = false;
+    }
+
     created_ = (::Shell_NotifyIconW(NIM_ADD, &nid) != FALSE);
+    if (created_ && shellTray) {
+        lastShellTrayHwnd_ = shellTray;
+    }
     return created_;
 }
 
@@ -66,6 +103,8 @@ void TrayIcon::Destroy() {
         trayIconHandle_ = nullptr;
     }
     ownerHwnd_ = nullptr;
+    hInstance_ = nullptr;
+    lastShellTrayHwnd_ = nullptr;
 }
 
 void TrayIcon::UpdateTooltip(const wchar_t* text) {
