@@ -937,28 +937,6 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*lp
         }
     };
     guiCbs.onDeleteWallpaper = [&app](const std::wstring& id) { DeleteWallpaperFromLibrary(app, id); };
-    guiCbs.onTogglePlayPause = [&app]() {
-        app.config.userPaused = !app.config.userPaused;
-        velodesk::ConfigManager::Save(app.config);
-        UpdateEffectivePlayback(app);
-    };
-    guiCbs.onToggleMute = [&app]() {
-        app.config.muted = !app.config.muted;
-        velodesk::ConfigManager::Save(app.config);
-        if (app.engineInitialized) {
-            app.player.SetMuted(app.config.muted, app.config.volume);
-        }
-    };
-    guiCbs.onSetVolume = [&app](double vol) {
-        app.config.volume = std::clamp(vol, 0.0, 1.0);
-        if (vol > 0.01 && app.config.muted) {
-            app.config.muted = false;
-        }
-        velodesk::ConfigManager::Save(app.config);
-        if (app.engineInitialized) {
-            app.player.SetMuted(app.config.muted, app.config.volume);
-        }
-    };
     guiCbs.onToggleInstantBootService = [&app]() { ToggleInstantBootService(app); };
     guiCbs.onTogglePauseFullscreen = [&app]() {
         app.config.pauseOnFullscreen = !app.config.pauseOnFullscreen;
@@ -989,13 +967,6 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*lp
                 /*onlyIfNeeded=*/false,
                 /*allowRegenerateCache=*/true,
                 /*userInitiated=*/true);
-        }
-    };
-    guiCbs.onToggleFillMode = [&app]() {
-        app.config.fillModeCrop = !app.config.fillModeCrop;
-        velodesk::ConfigManager::Save(app.config);
-        if (app.engineInitialized) {
-            app.player.SetFillModeCrop(app.config.fillModeCrop);
         }
     };
     guiCbs.onGuiHidden = []() { velodesk::TrimProcessWorkingSet(); };

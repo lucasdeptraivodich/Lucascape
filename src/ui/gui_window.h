@@ -36,14 +36,10 @@ struct GuiCallbacks {
     std::function<void(const std::vector<std::wstring>& paths)> onAddInputs;
     std::function<void(const std::wstring& wallpaperId)> onSelectWallpaper;
     std::function<void(const std::wstring& wallpaperId)> onDeleteWallpaper;
-    std::function<void()> onTogglePlayPause;
-    std::function<void()> onToggleMute;
-    std::function<void(double volume)> onSetVolume;
     std::function<void()> onToggleInstantBootService;
     std::function<void()> onTogglePauseFullscreen;
     std::function<void()> onTogglePauseBattery;
     std::function<void()> onToggleSyncLockScreen;
-    std::function<void()> onToggleFillMode;
     std::function<void()> onGuiHidden;
     std::function<AppConfig()> queryConfig;
     std::function<RuntimeStatus()> queryStatus;
@@ -53,7 +49,7 @@ struct GuiCallbacks {
 /**
  * @brief Lazy-loaded hardware-accelerated Direct2D dark-mode GUI.
  *        Supports unified MP4/MOV + Live Photo (.heic/.jpg + .mov) drop/picker,
- *        LIVE badge thumbnails, and 1-click Lock Screen sync toggle.
+ *        concentric rounded thumbnails, and 1-click Vietnamese controls.
  */
 class GuiWindow final {
 public:
@@ -80,10 +76,7 @@ private:
         AddBtn,
         Card,
         CardDelete,
-        PlayPauseBtn,
-        MuteBtn,
-        FillModeBtn,
-        VolumeSlider,
+        DropSlot,
         ToggleInstantBoot,
         ToggleFullscreenPause,
         ToggleBatteryPause,
@@ -97,10 +90,16 @@ private:
         D2D1_RECT_F deleteRect{};
         std::wstring id;
         std::wstring name;
+        std::wstring resolutionBadge;
         std::wstring thumbPath;
         bool active = false;
         bool isLivePhoto = false;
         bool isFileMissing = false;
+    };
+
+    struct ThumbEntry {
+        Microsoft::WRL::ComPtr<ID2D1Bitmap> bitmap;
+        Microsoft::WRL::ComPtr<ID2D1BitmapBrush> brush;
     };
 
     static LRESULT CALLBACK StaticWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
@@ -110,7 +109,7 @@ private:
     bool EnsureDeviceIndependentResources();
     bool EnsureRenderTarget();
     void ReleaseAllD2dResources();
-    ID2D1Bitmap* GetOrLoadThumbnail(const std::wstring& id, const std::wstring& thumbPath);
+    const ThumbEntry* GetOrLoadThumbnail(const std::wstring& id, const std::wstring& thumbPath);
 
     void ComputeLayout(const AppConfig& cfg);
     void Render();
@@ -121,7 +120,6 @@ private:
         bool hovered);
 
     HitTarget HitTest(float dipX, float dipY, int* outCardIdx = nullptr) const noexcept;
-    void UpdateVolumeFromDipX(float dipX);
     void OpenMediaPickerDialog();
 
     HINSTANCE hInstance_ = nullptr;
@@ -135,6 +133,7 @@ private:
     Microsoft::WRL::ComPtr<IDWriteFactory> dwriteFactory_;
     Microsoft::WRL::ComPtr<IWICImagingFactory> wicFactory_;
     Microsoft::WRL::ComPtr<ID2D1HwndRenderTarget> renderTarget_;
+    Microsoft::WRL::ComPtr<ID2D1StrokeStyle> dashedStroke_;
 
     Microsoft::WRL::ComPtr<IDWriteTextFormat> titleFormat_;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> subtitleFormat_;
@@ -145,7 +144,7 @@ private:
     Microsoft::WRL::ComPtr<IDWriteTextFormat> badgeFormat_;
 
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> brush_;
-    std::unordered_map<std::wstring, Microsoft::WRL::ComPtr<ID2D1Bitmap>> thumbCache_;
+    std::unordered_map<std::wstring, ThumbEntry> thumbCache_;
 
     float dipWidth_ = 1020.0f;
     float dipHeight_ = 660.0f;
@@ -154,11 +153,9 @@ private:
 
     D2D1_RECT_F addBtnRect_{};
     D2D1_RECT_F galleryAreaRect_{};
+    D2D1_RECT_F dropSlotRect_{};
+    bool hasDropSlot_ = false;
     D2D1_RECT_F dockRect_{};
-    D2D1_RECT_F playPauseRect_{};
-    D2D1_RECT_F muteRect_{};
-    D2D1_RECT_F fillModeBtnRect_{};
-    D2D1_RECT_F volumeTrackRect_{};
     D2D1_RECT_F toggleBootRect_{};
     D2D1_RECT_F toggleFullscreenRect_{};
     D2D1_RECT_F toggleBatteryRect_{};
@@ -168,7 +165,6 @@ private:
     std::wstring noticeText_;
     HitTarget hoverTarget_ = HitTarget::None;
     int hoverCardIdx_ = -1;
-    bool draggingVolume_ = false;
     bool trackingMouseLeave_ = false;
 };
 

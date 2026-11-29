@@ -46,7 +46,7 @@ bool TrayIcon::Create(HWND ownerHwnd, HINSTANCE hInstance, TrayCallbacks callbac
     nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
     nid.uCallbackMessage = kCallbackMessage;
     nid.hIcon = trayIconHandle_ ? trayIconHandle_ : ::LoadIconW(nullptr, IDI_APPLICATION);
-    ::wcscpy_s(nid.szTip, L"VeloDesk Live Wallpaper");
+    ::wcscpy_s(nid.szTip, L"VeloDesk - H\u00ecnh n\u1ec1n \u0111\u1ed9ng");
 
     created_ = (::Shell_NotifyIconW(NIM_ADD, &nid) != FALSE);
     return created_;
@@ -102,12 +102,12 @@ void TrayIcon::ShowContextMenu() {
     HMENU menu = ::CreatePopupMenu();
     if (!menu) return;
 
-    ::AppendMenuW(menu, MF_STRING, IDM_OPEN_GUI, L"Open VeloDesk");
+    ::AppendMenuW(menu, MF_STRING, IDM_OPEN_GUI, L"M\u1edf VeloDesk");
     ::AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    ::AppendMenuW(menu, MF_STRING, IDM_TOGGLE_PAUSE, paused ? L"Resume" : L"Pause");
-    ::AppendMenuW(menu, MF_STRING, IDM_TOGGLE_MUTE, muted ? L"Unmute" : L"Mute");
+    ::AppendMenuW(menu, MF_STRING, IDM_TOGGLE_PAUSE, paused ? L"Ti\u1ebfp t\u1ee5c ph\u00e1t" : L"T\u1ea1m d\u1eebng");
+    ::AppendMenuW(menu, MF_STRING, IDM_TOGGLE_MUTE, muted ? L"B\u1eadt \u00e2m thanh" : L"T\u1eaft ti\u1ebfng");
     ::AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    ::AppendMenuW(menu, MF_STRING, IDM_EXIT_APP, L"Exit VeloDesk");
+    ::AppendMenuW(menu, MF_STRING, IDM_EXIT_APP, L"Tho\u00e1t VeloDesk");
 
     ::SetMenuDefaultItem(menu, IDM_OPEN_GUI, FALSE);
     ::SetForegroundWindow(ownerHwnd_);
