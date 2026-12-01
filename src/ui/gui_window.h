@@ -14,6 +14,14 @@
 
 namespace velodesk {
 
+struct MonitorUiInfo {
+    std::wstring monitorKey;
+    std::wstring friendlyLabel;
+    std::wstring activeWallpaperId;
+    bool isPrimary = false;
+    bool enabled = true;
+};
+
 struct RuntimeStatus {
     bool hasActiveWallpaper = false;
     bool activeFileMissing = false;
@@ -27,17 +35,25 @@ struct RuntimeStatus {
     double volume = 0.50;
     bool fillModeCrop = true;
     bool pauseOnFullscreen = true;
+    FullscreenPauseScope fullscreenPauseScope = FullscreenPauseScope::PerMonitor;
     bool pauseOnBattery = false;
     bool syncLockScreen = true;
     bool serviceInstalled = false;
+    MultiMonitorMode multiMonitorMode = MultiMonitorMode::SyncAll;
+    size_t selectedMonitorIndex = 0;
+    std::vector<MonitorUiInfo> monitors;
 };
 
 struct GuiCallbacks {
     std::function<void(const std::vector<std::wstring>& paths)> onAddInputs;
     std::function<void(const std::wstring& wallpaperId)> onSelectWallpaper;
     std::function<void(const std::wstring& wallpaperId)> onDeleteWallpaper;
+    std::function<void()> onCycleMultiMonitorMode;
+    std::function<void(size_t monitorIndex)> onSelectTargetMonitor;
+    std::function<void(size_t monitorIndex)> onToggleTargetMonitorEnabled;
     std::function<void()> onToggleInstantBootService;
     std::function<void()> onTogglePauseFullscreen;
+    std::function<void()> onToggleFullscreenScope;
     std::function<void()> onTogglePauseBattery;
     std::function<void()> onToggleSyncLockScreen;
     std::function<void()> onGuiHidden;
@@ -74,11 +90,15 @@ private:
     enum class HitTarget {
         None = 0,
         AddBtn,
+        MultiMonitorModeBtn,
+        MonitorChip,
+        MonitorPowerToggleBtn,
         Card,
         CardDelete,
         DropSlot,
         ToggleInstantBoot,
         ToggleFullscreenPause,
+        ToggleFullscreenScope,
         ToggleBatteryPause,
         ToggleSyncLockScreen
     };
@@ -91,8 +111,10 @@ private:
         std::wstring id;
         std::wstring name;
         std::wstring resolutionBadge;
+        std::wstring activeBadge;
         std::wstring thumbPath;
         bool active = false;
+        bool activeOnSelectedMonitor = false;
         bool isLivePhoto = false;
         bool isFileMissing = false;
     };
@@ -111,15 +133,16 @@ private:
     void ReleaseAllD2dResources();
     const ThumbEntry* GetOrLoadThumbnail(const std::wstring& id, const std::wstring& thumbPath);
 
-    void ComputeLayout(const AppConfig& cfg);
+    void ComputeLayout(const AppConfig& cfg, const RuntimeStatus& st);
     void Render();
     void DrawToggleSwitch(
         const D2D1_RECT_F& rowRect,
         const wchar_t* title,
         bool checked,
-        bool hovered);
+        bool hovered,
+        float extraRightReserve = 0.0f);
 
-    HitTarget HitTest(float dipX, float dipY, int* outCardIdx = nullptr) const noexcept;
+    HitTarget HitTest(float dipX, float dipY, int* outItemIdx = nullptr) const noexcept;
     void OpenMediaPickerDialog();
 
     HINSTANCE hInstance_ = nullptr;
@@ -152,19 +175,25 @@ private:
     float maxScrollY_ = 0.0f;
 
     D2D1_RECT_F addBtnRect_{};
+    D2D1_RECT_F modeBtnRect_{};
+    std::vector<D2D1_RECT_F> monitorChipRects_;
+    D2D1_RECT_F monitorPowerRect_{};
+    bool hasMonitorPowerBtn_ = false;
     D2D1_RECT_F galleryAreaRect_{};
     D2D1_RECT_F dropSlotRect_{};
     bool hasDropSlot_ = false;
     D2D1_RECT_F dockRect_{};
     D2D1_RECT_F toggleBootRect_{};
     D2D1_RECT_F toggleFullscreenRect_{};
+    D2D1_RECT_F fullscreenScopeRect_{};
+    bool hasFullscreenScopeRect_ = false;
     D2D1_RECT_F toggleBatteryRect_{};
     D2D1_RECT_F toggleLockSyncRect_{};
     std::vector<CardLayout> cards_;
 
     std::wstring noticeText_;
     HitTarget hoverTarget_ = HitTarget::None;
-    int hoverCardIdx_ = -1;
+    int hoverItemIdx_ = -1;
     bool trackingMouseLeave_ = false;
 };
 

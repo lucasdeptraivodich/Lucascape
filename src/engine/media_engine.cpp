@@ -1,10 +1,30 @@
 #include "engine/media_engine.h"
 #include "common/win_helpers.h"
+#include "engine/blit_shaders.h"
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 
 namespace velodesk {
+namespace {
+
+struct alignas(16) BlitParamsCB {
+    float uvLeft = 0.0f;
+    float uvTop = 0.0f;
+    float uvRight = 1.0f;
+    float uvBottom = 1.0f;
+};
+
+[[nodiscard]] bool RectEquals(const RECT& a, const RECT& b) noexcept {
+    return a.left == b.left && a.top == b.top && a.right == b.right && a.bottom == b.bottom;
+}
+
+[[nodiscard]] bool IsDeviceRemovedHr(HRESULT hr) noexcept {
+    return hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET;
+}
+
+}  // namespace
 
 class MediaEngineNotifyImpl final : public IMFMediaEngineNotify {
 public:
@@ -55,17 +75,8 @@ MediaEnginePlayer::~MediaEnginePlayer() {
     Shutdown();
 }
 
-bool MediaEnginePlayer::Initialize(HWND targetHwnd, UINT width, UINT height, std::wstring* outError) {
+bool MediaEnginePlayer::Initialize(std::wstring* outError) {
     Shutdown();
-
-    if (!targetHwnd || !::IsWindow(targetHwnd)) {
-        if (outError) *outError = L"Invalid target HWND for MediaEnginePlayer.";
-        return false;
-    }
-
-    targetHwnd_ = targetHwnd;
-    width_ = std::max(1u, width);
-    height_ = std::max(1u, height);
 
     wakeEvent_ = ::CreateEventW(nullptr, FALSE, FALSE, nullptr);
     if (!wakeEvent_) {
@@ -73,7 +84,7 @@ bool MediaEnginePlayer::Initialize(HWND targetHwnd, UINT width, UINT height, std
         return false;
     }
 
-    if (!CreateDeviceAndSwapChain(targetHwnd_, width_, height_, outError)) {
+    if (!CreateD3DDeviceAndPipeline(outError)) {
         Shutdown();
         return false;
     }
@@ -124,9 +135,16 @@ void MediaEnginePlayer::Shutdown() {
         }
         notifyCallback_.Reset();
         dxgiDeviceManager_.Reset();
-        reusableBackBuffer_.Reset();
+
+        outputs_.clear();
+        sharedFrameSrv_.Reset();
+        sharedFrameTex_.Reset();
+        rasterizerState_.Reset();
+        linearSampler_.Reset();
+        blitCB_.Reset();
+        blitPS_.Reset();
+        blitVS_.Reset();
         primaryOutput_.Reset();
-        swapChain_.Reset();
         dxgiFactory_.Reset();
         d3dMultithread_.Reset();
         if (d3dContext_) {
@@ -135,6 +153,8 @@ void MediaEnginePlayer::Shutdown() {
             d3dContext_.Reset();
         }
         d3dDevice_.Reset();
+        currentVideoPath_.clear();
+        hasRenderedFrame_ = false;
     }
 
     if (wakeEvent_) {
@@ -142,9 +162,6 @@ void MediaEnginePlayer::Shutdown() {
         wakeEvent_ = nullptr;
     }
 
-    targetHwnd_ = nullptr;
-    width_ = 0;
-    height_ = 0;
     videoWidth_ = 0;
     videoHeight_ = 0;
     mediaReady_.store(false, std::memory_order_release);
@@ -153,7 +170,7 @@ void MediaEnginePlayer::Shutdown() {
     deviceLost_.store(false, std::memory_order_release);
 }
 
-bool MediaEnginePlayer::CreateDeviceAndSwapChain(HWND targetHwnd, UINT width, UINT height, std::wstring* outError) {
+bool MediaEnginePlayer::CreateD3DDeviceAndPipeline(std::wstring* outError) {
     const D3D_FEATURE_LEVEL levels[] = {
         D3D_FEATURE_LEVEL_11_1,
         D3D_FEATURE_LEVEL_11_0,
@@ -234,11 +251,55 @@ bool MediaEnginePlayer::CreateDeviceAndSwapChain(HWND targetHwnd, UINT width, UI
         return false;
     }
 
-    dxgiFactory_->MakeWindowAssociation(targetHwnd, DXGI_MWA_NO_ALT_ENTER | DXGI_MWA_NO_WINDOW_CHANGES);
+    hr = d3dDevice_->CreateVertexShader(kBlitVSBytecode, sizeof(kBlitVSBytecode), nullptr, &blitVS_);
+    if (SUCCEEDED(hr)) {
+        hr = d3dDevice_->CreatePixelShader(kBlitPSBytecode, sizeof(kBlitPSBytecode), nullptr, &blitPS_);
+    }
+    if (SUCCEEDED(hr)) {
+        D3D11_BUFFER_DESC cbDesc{};
+        cbDesc.ByteWidth = sizeof(BlitParamsCB);
+        cbDesc.Usage = D3D11_USAGE_DEFAULT;
+        cbDesc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+        hr = d3dDevice_->CreateBuffer(&cbDesc, nullptr, &blitCB_);
+    }
+    if (SUCCEEDED(hr)) {
+        D3D11_SAMPLER_DESC sampDesc{};
+        sampDesc.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
+        sampDesc.AddressU = D3D11_TEXTURE_ADDRESS_CLAMP;
+        sampDesc.AddressV = D3D11_TEXTURE_ADDRESS_CLAMP;
+        sampDesc.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+        sampDesc.ComparisonFunc = D3D11_COMPARISON_NEVER;
+        sampDesc.MaxLOD = D3D11_FLOAT32_MAX;
+        hr = d3dDevice_->CreateSamplerState(&sampDesc, &linearSampler_);
+    }
+    if (SUCCEEDED(hr)) {
+        D3D11_RASTERIZER_DESC rsDesc{};
+        rsDesc.FillMode = D3D11_FILL_SOLID;
+        rsDesc.CullMode = D3D11_CULL_NONE;
+        rsDesc.DepthClipEnable = FALSE;
+        hr = d3dDevice_->CreateRasterizerState(&rsDesc, &rasterizerState_);
+    }
+    if (FAILED(hr)) {
+        if (outError) *outError = L"D3D11 blit pipeline setup failed: " + FormatHResult(hr);
+        return false;
+    }
+
+    return true;
+}
+
+bool MediaEnginePlayer::CreateTargetSwapChainLocked(OutputTarget& target) {
+    if (!d3dDevice_ || !dxgiFactory_ || !target.hwnd || !::IsWindow(target.hwnd)) {
+        return false;
+    }
+
+    target.rtv.Reset();
+    target.swapChain.Reset();
+
+    dxgiFactory_->MakeWindowAssociation(target.hwnd, DXGI_MWA_NO_ALT_ENTER | DXGI_MWA_NO_WINDOW_CHANGES);
 
     DXGI_SWAP_CHAIN_DESC1 scDesc{};
-    scDesc.Width = width;
-    scDesc.Height = height;
+    scDesc.Width = std::max(1u, target.width);
+    scDesc.Height = std::max(1u, target.height);
     scDesc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
     scDesc.SampleDesc.Count = 1;
     scDesc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
@@ -247,36 +308,58 @@ bool MediaEnginePlayer::CreateDeviceAndSwapChain(HWND targetHwnd, UINT width, UI
     scDesc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
     scDesc.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
 
-    hr = dxgiFactory_->CreateSwapChainForHwnd(d3dDevice_.Get(), targetHwnd, &scDesc, nullptr, nullptr, &swapChain_);
+    HRESULT hr = dxgiFactory_->CreateSwapChainForHwnd(
+        d3dDevice_.Get(), target.hwnd, &scDesc, nullptr, nullptr, &target.swapChain);
     if (FAILED(hr)) {
         scDesc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
-        hr = dxgiFactory_->CreateSwapChainForHwnd(d3dDevice_.Get(), targetHwnd, &scDesc, nullptr, nullptr, &swapChain_);
+        hr = dxgiFactory_->CreateSwapChainForHwnd(
+            d3dDevice_.Get(), target.hwnd, &scDesc, nullptr, nullptr, &target.swapChain);
     }
     if (FAILED(hr)) {
         scDesc.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
         scDesc.BufferCount = 2;
-        hr = dxgiFactory_->CreateSwapChainForHwnd(d3dDevice_.Get(), targetHwnd, &scDesc, nullptr, nullptr, &swapChain_);
+        hr = dxgiFactory_->CreateSwapChainForHwnd(
+            d3dDevice_.Get(), target.hwnd, &scDesc, nullptr, nullptr, &target.swapChain);
     }
-    if (FAILED(hr)) {
-        if (outError) *outError = L"CreateSwapChainForHwnd failed: " + FormatHResult(hr);
+    if (FAILED(hr) || !target.swapChain) {
+        if (IsDeviceRemovedHr(hr)) {
+            deviceLost_.store(true, std::memory_order_release);
+        }
         return false;
     }
 
-    // Create a single reusable ID3D11Texture2D render target for TransferVideoFrame.
-    return EnsureReusableBackBufferLocked();
+    ComPtr<ID3D11Texture2D> backBuffer;
+    hr = target.swapChain->GetBuffer(0, IID_PPV_ARGS(&backBuffer));
+    if (FAILED(hr)) {
+        if (IsDeviceRemovedHr(hr)) {
+            deviceLost_.store(true, std::memory_order_release);
+        }
+        target.swapChain.Reset();
+        return false;
+    }
+
+    hr = d3dDevice_->CreateRenderTargetView(backBuffer.Get(), nullptr, &target.rtv);
+    if (FAILED(hr)) {
+        target.swapChain.Reset();
+        return false;
+    }
+    return true;
 }
 
-bool MediaEnginePlayer::EnsureReusableBackBufferLocked() {
-    if (reusableBackBuffer_) {
+bool MediaEnginePlayer::EnsureSharedFrameTextureLocked() {
+    if (sharedFrameTex_ && sharedFrameSrv_) {
         return true;
     }
-    if (!d3dDevice_ || width_ == 0 || height_ == 0) {
+    if (!d3dDevice_ || videoWidth_ == 0 || videoHeight_ == 0) {
         return false;
     }
 
+    sharedFrameSrv_.Reset();
+    sharedFrameTex_.Reset();
+
     D3D11_TEXTURE2D_DESC texDesc{};
-    texDesc.Width = width_;
-    texDesc.Height = height_;
+    texDesc.Width = videoWidth_;
+    texDesc.Height = videoHeight_;
     texDesc.MipLevels = 1;
     texDesc.ArraySize = 1;
     texDesc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
@@ -285,8 +368,20 @@ bool MediaEnginePlayer::EnsureReusableBackBufferLocked() {
     texDesc.Usage = D3D11_USAGE_DEFAULT;
     texDesc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
 
-    const HRESULT hr = d3dDevice_->CreateTexture2D(&texDesc, nullptr, &reusableBackBuffer_);
-    return SUCCEEDED(hr) && reusableBackBuffer_;
+    HRESULT hr = d3dDevice_->CreateTexture2D(&texDesc, nullptr, &sharedFrameTex_);
+    if (FAILED(hr) || !sharedFrameTex_) {
+        if (IsDeviceRemovedHr(hr)) {
+            deviceLost_.store(true, std::memory_order_release);
+        }
+        return false;
+    }
+
+    hr = d3dDevice_->CreateShaderResourceView(sharedFrameTex_.Get(), nullptr, &sharedFrameSrv_);
+    if (FAILED(hr) || !sharedFrameSrv_) {
+        sharedFrameTex_.Reset();
+        return false;
+    }
+    return true;
 }
 
 bool MediaEnginePlayer::CreateMediaEngine(std::wstring* outError) {
@@ -332,13 +427,23 @@ bool MediaEnginePlayer::CreateMediaEngine(std::wstring* outError) {
 
 bool MediaEnginePlayer::RecoverLostDevice() {
     std::lock_guard lock(engineMutex_);
-    if (!targetHwnd_ || !::IsWindow(targetHwnd_)) {
+    if (!dxgiDeviceManager_) {
         return false;
     }
 
-    reusableBackBuffer_.Reset();
+    for (auto& t : outputs_) {
+        t.rtv.Reset();
+        t.swapChain.Reset();
+    }
+    sharedFrameSrv_.Reset();
+    sharedFrameTex_.Reset();
+    hasRenderedFrame_ = false;
+    rasterizerState_.Reset();
+    linearSampler_.Reset();
+    blitCB_.Reset();
+    blitPS_.Reset();
+    blitVS_.Reset();
     primaryOutput_.Reset();
-    swapChain_.Reset();
     dxgiFactory_.Reset();
     d3dMultithread_.Reset();
     if (d3dContext_) {
@@ -349,16 +454,134 @@ bool MediaEnginePlayer::RecoverLostDevice() {
     d3dDevice_.Reset();
 
     std::wstring err;
-    if (!CreateDeviceAndSwapChain(targetHwnd_, std::max(1u, width_), std::max(1u, height_), &err)) {
+    if (!CreateD3DDeviceAndPipeline(&err)) {
         return false;
     }
 
-    if (dxgiDeviceManager_ && FAILED(dxgiDeviceManager_->ResetDevice(d3dDevice_.Get(), resetToken_))) {
+    if (FAILED(dxgiDeviceManager_->ResetDevice(d3dDevice_.Get(), resetToken_))) {
         return false;
+    }
+
+    for (auto& t : outputs_) {
+        static_cast<void>(CreateTargetSwapChainLocked(t));
     }
 
     deviceLost_.store(false, std::memory_order_release);
     return true;
+}
+
+bool MediaEnginePlayer::SyncOutputs(
+    const std::vector<OutputTargetDesc>& desiredOutputs,
+    const RECT& virtualBounds,
+    bool spanMode) {
+
+    bool needRedraw = false;
+    {
+        std::lock_guard lock(engineMutex_);
+        const bool spanChanged = (spanMode_ != spanMode) || !RectEquals(virtualBounds_, virtualBounds);
+        spanMode_ = spanMode;
+        virtualBounds_ = virtualBounds;
+
+        std::vector<OutputTarget> nextOutputs;
+        nextOutputs.reserve(desiredOutputs.size());
+        bool setOrGeometryChanged = false;
+
+        for (const auto& desc : desiredOutputs) {
+            if (!desc.hwnd || !::IsWindow(desc.hwnd)) {
+                continue;
+            }
+            const UINT targetW = std::max(1u, desc.width);
+            const UINT targetH = std::max(1u, desc.height);
+
+            auto it = std::find_if(outputs_.begin(), outputs_.end(), [&](const OutputTarget& existing) {
+                return existing.hwnd == desc.hwnd;
+            });
+
+            if (it != outputs_.end()) {
+                OutputTarget kept = std::move(*it);
+                kept.monitorKey = desc.monitorKey;
+                kept.monitorRect = desc.monitorRect;
+                kept.occluded = desc.occluded;
+
+                if (!kept.swapChain || kept.width != targetW || kept.height != targetH) {
+                    kept.width = targetW;
+                    kept.height = targetH;
+                    kept.rtv.Reset();
+                    if (d3dContext_) {
+                        d3dContext_->ClearState();
+                        d3dContext_->Flush();
+                    }
+                    if (kept.swapChain) {
+                        const HRESULT hr = kept.swapChain->ResizeBuffers(0, targetW, targetH, DXGI_FORMAT_UNKNOWN, 0);
+                        if (IsDeviceRemovedHr(hr)) {
+                            deviceLost_.store(true, std::memory_order_release);
+                        } else if (SUCCEEDED(hr)) {
+                            ComPtr<ID3D11Texture2D> backBuffer;
+                            if (SUCCEEDED(kept.swapChain->GetBuffer(0, IID_PPV_ARGS(&backBuffer))) &&
+                                SUCCEEDED(d3dDevice_->CreateRenderTargetView(backBuffer.Get(), nullptr, &kept.rtv))) {
+                                setOrGeometryChanged = true;
+                            } else {
+                                static_cast<void>(CreateTargetSwapChainLocked(kept));
+                                setOrGeometryChanged = true;
+                            }
+                        } else {
+                            static_cast<void>(CreateTargetSwapChainLocked(kept));
+                            setOrGeometryChanged = true;
+                        }
+                    } else {
+                        static_cast<void>(CreateTargetSwapChainLocked(kept));
+                        setOrGeometryChanged = true;
+                    }
+                }
+                nextOutputs.push_back(std::move(kept));
+            } else {
+                OutputTarget added;
+                added.monitorKey = desc.monitorKey;
+                added.hwnd = desc.hwnd;
+                added.width = targetW;
+                added.height = targetH;
+                added.monitorRect = desc.monitorRect;
+                added.occluded = desc.occluded;
+                static_cast<void>(CreateTargetSwapChainLocked(added));
+                setOrGeometryChanged = true;
+                nextOutputs.push_back(std::move(added));
+            }
+        }
+
+        if (nextOutputs.size() != outputs_.size()) {
+            setOrGeometryChanged = true;
+        }
+        outputs_ = std::move(nextOutputs);
+        needRedraw = (setOrGeometryChanged || spanChanged) && hasRenderedFrame_;
+
+        if (needRedraw && !deviceLost_.load(std::memory_order_acquire)) {
+            BlitToAllTargetsLocked();
+        }
+    }
+
+    if (needRedraw && wakeEvent_) {
+        ::SetEvent(wakeEvent_);
+    }
+    return true;
+}
+
+void MediaEnginePlayer::UpdateOutputOcclusion(const std::vector<std::wstring>& occludedKeys, bool allPaused) {
+    bool wokeUnoccluded = false;
+    {
+        std::lock_guard lock(engineMutex_);
+        for (auto& target : outputs_) {
+            const bool isOccluded =
+                std::find(occludedKeys.begin(), occludedKeys.end(), target.monitorKey) != occludedKeys.end();
+            if (target.occluded && !isOccluded && !allPaused && hasRenderedFrame_) {
+                wokeUnoccluded = true;
+            }
+            target.occluded = isOccluded;
+        }
+        if (wokeUnoccluded && !deviceLost_.load(std::memory_order_acquire)) {
+            BlitToAllTargetsLocked();
+        }
+    }
+    SetPaused(allPaused);
 }
 
 bool MediaEnginePlayer::LoadSource(
@@ -381,6 +604,7 @@ bool MediaEnginePlayer::LoadSource(
             return false;
         }
 
+        currentVideoPath_ = videoPath;
         currentVolume_ = std::clamp(volume, 0.0, 1.0);
         muted_.store(muted, std::memory_order_release);
         fillModeCrop_.store(fillModeCrop, std::memory_order_release);
@@ -390,6 +614,9 @@ bool MediaEnginePlayer::LoadSource(
         prewarmFramePending_.store(!startPlaying, std::memory_order_release);
         videoWidth_ = 0;
         videoHeight_ = 0;
+        hasRenderedFrame_ = false;
+        sharedFrameSrv_.Reset();
+        sharedFrameTex_.Reset();
 
         // Apply muted & volume BEFORE SetSource to prevent any brief audio burst on boot.
         mediaEngine_->SetMuted(muted ? TRUE : FALSE);
@@ -430,8 +657,12 @@ void MediaEnginePlayer::ClearSource() {
 
     {
         std::lock_guard lock(engineMutex_);
+        currentVideoPath_.clear();
         videoWidth_ = 0;
         videoHeight_ = 0;
+        hasRenderedFrame_ = false;
+        sharedFrameSrv_.Reset();
+        sharedFrameTex_.Reset();
         if (mediaEngine_) {
             mediaEngine_->SetAutoPlay(FALSE);
             mediaEngine_->Pause();
@@ -442,45 +673,6 @@ void MediaEnginePlayer::ClearSource() {
     if (wakeEvent_) {
         ::SetEvent(wakeEvent_);
     }
-}
-
-bool MediaEnginePlayer::Resize(UINT width, UINT height) {
-    const UINT newW = std::max(1u, width);
-    const UINT newH = std::max(1u, height);
-
-    {
-        std::lock_guard lock(engineMutex_);
-        if (newW == width_ && newH == height_) {
-            return true;
-        }
-        width_ = newW;
-        height_ = newH;
-
-        if (!swapChain_) {
-            return false;
-        }
-
-        // Release all references to swap-chain back buffers before ResizeBuffers.
-        reusableBackBuffer_.Reset();
-        if (d3dContext_) {
-            d3dContext_->ClearState();
-            d3dContext_->Flush();
-        }
-
-        const HRESULT hr = swapChain_->ResizeBuffers(0, width_, height_, DXGI_FORMAT_UNKNOWN, 0);
-        if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) {
-            deviceLost_.store(true, std::memory_order_release);
-        } else if (FAILED(hr)) {
-            return false;
-        } else {
-            RenderSingleFrameLocked();
-        }
-    }
-
-    if (wakeEvent_) {
-        ::SetEvent(wakeEvent_);
-    }
-    return true;
 }
 
 void MediaEnginePlayer::SetPaused(bool paused) {
@@ -519,9 +711,20 @@ void MediaEnginePlayer::SetMuted(bool muted, double volume) {
 
 void MediaEnginePlayer::SetFillModeCrop(bool crop) {
     fillModeCrop_.store(crop, std::memory_order_release);
+    {
+        std::lock_guard lock(engineMutex_);
+        if (hasRenderedFrame_ && !deviceLost_.load(std::memory_order_acquire)) {
+            BlitToAllTargetsLocked();
+        }
+    }
     if (wakeEvent_) {
         ::SetEvent(wakeEvent_);
     }
+}
+
+std::wstring MediaEnginePlayer::CurrentSourcePath() const {
+    std::lock_guard lock(engineMutex_);
+    return currentVideoPath_;
 }
 
 void MediaEnginePlayer::OnMediaEngineEvent(DWORD event) {
@@ -549,14 +752,18 @@ void MediaEnginePlayer::OnMediaEngineEvent(DWORD event) {
     }
 }
 
-MFVideoNormalizedRect MediaEnginePlayer::ComputeSourceRect(UINT targetWidth, UINT targetHeight) const noexcept {
-    if (!fillModeCrop_.load(std::memory_order_acquire) ||
-        videoWidth_ == 0 || videoHeight_ == 0 || targetWidth == 0 || targetHeight == 0) {
+MFVideoNormalizedRect MediaEnginePlayer::ComputeCropUvRect(
+    UINT videoW,
+    UINT videoH,
+    UINT targetW,
+    UINT targetH) noexcept {
+
+    if (videoW == 0 || videoH == 0 || targetW == 0 || targetH == 0) {
         return MFVideoNormalizedRect{0.0f, 0.0f, 1.0f, 1.0f};
     }
 
-    const double videoAspect = static_cast<double>(videoWidth_) / static_cast<double>(videoHeight_);
-    const double targetAspect = static_cast<double>(targetWidth) / static_cast<double>(targetHeight);
+    const double videoAspect = static_cast<double>(videoW) / static_cast<double>(videoH);
+    const double targetAspect = static_cast<double>(targetW) / static_cast<double>(targetH);
     if (std::abs(videoAspect - targetAspect) < 1e-4) {
         return MFVideoNormalizedRect{0.0f, 0.0f, 1.0f, 1.0f};
     }
@@ -572,31 +779,36 @@ MFVideoNormalizedRect MediaEnginePlayer::ComputeSourceRect(UINT targetWidth, UIN
     return MFVideoNormalizedRect{0.0f, margin, 1.0f, 1.0f - margin};
 }
 
-void MediaEnginePlayer::RenderSingleFrameLocked() {
-    if (!mediaEngine_ || !swapChain_ || width_ == 0 || height_ == 0) {
+void MediaEnginePlayer::CaptureFrameAndBlitAllLocked() {
+    if (!mediaEngine_ || outputs_.empty()) {
         return;
     }
 
-    if (videoWidth_ == 0 || videoHeight_ == 0) {
-        DWORD vw = 0;
-        DWORD vh = 0;
-        if (SUCCEEDED(mediaEngine_->GetNativeVideoSize(&vw, &vh)) && vw > 0 && vh > 0) {
+    DWORD vw = 0;
+    DWORD vh = 0;
+    if (SUCCEEDED(mediaEngine_->GetNativeVideoSize(&vw, &vh)) && vw > 0 && vh > 0) {
+        if (vw != videoWidth_ || vh != videoHeight_) {
             videoWidth_ = vw;
             videoHeight_ = vh;
+            sharedFrameSrv_.Reset();
+            sharedFrameTex_.Reset();
+            hasRenderedFrame_ = false;
         }
     }
 
-    if (!EnsureReusableBackBufferLocked()) {
+    if (!EnsureSharedFrameTextureLocked()) {
         return;
     }
 
-    const MFVideoNormalizedRect srcRect = ComputeSourceRect(width_, height_);
-    const RECT dstRect{0, 0, static_cast<LONG>(width_), static_cast<LONG>(height_)};
+    // Transfer full native decoded video frame ONCE into VRAM shared texture.
+    const MFVideoNormalizedRect fullSrc{0.0f, 0.0f, 1.0f, 1.0f};
+    const RECT dstRect{0, 0, static_cast<LONG>(videoWidth_), static_cast<LONG>(videoHeight_)};
     const MFARGB borderColor{0, 0, 0, 255};
 
-    HRESULT hr = mediaEngine_->TransferVideoFrame(reusableBackBuffer_.Get(), &srcRect, &dstRect, &borderColor);
-    if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) {
-        reusableBackBuffer_.Reset();
+    const HRESULT hr = mediaEngine_->TransferVideoFrame(sharedFrameTex_.Get(), &fullSrc, &dstRect, &borderColor);
+    if (IsDeviceRemovedHr(hr)) {
+        sharedFrameSrv_.Reset();
+        sharedFrameTex_.Reset();
         deviceLost_.store(true, std::memory_order_release);
         return;
     }
@@ -604,21 +816,96 @@ void MediaEnginePlayer::RenderSingleFrameLocked() {
         return;
     }
 
-    ComPtr<ID3D11Texture2D> swapBackBuffer;
-    hr = swapChain_->GetBuffer(0, IID_PPV_ARGS(&swapBackBuffer));
-    if (FAILED(hr)) {
-        if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) {
-            reusableBackBuffer_.Reset();
-            deviceLost_.store(true, std::memory_order_release);
-        }
+    hasRenderedFrame_ = true;
+    BlitToAllTargetsLocked();
+}
+
+void MediaEnginePlayer::BlitToAllTargetsLocked() {
+    if (!d3dContext_ || !sharedFrameSrv_ || !hasRenderedFrame_ || outputs_.empty()) {
         return;
     }
 
-    d3dContext_->CopyResource(swapBackBuffer.Get(), reusableBackBuffer_.Get());
+    d3dContext_->IASetInputLayout(nullptr);
+    d3dContext_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    d3dContext_->VSSetShader(blitVS_.Get(), nullptr, 0);
+    d3dContext_->VSSetConstantBuffers(0, 1, blitCB_.GetAddressOf());
+    d3dContext_->PSSetShader(blitPS_.Get(), nullptr, 0);
+    d3dContext_->PSSetShaderResources(0, 1, sharedFrameSrv_.GetAddressOf());
+    d3dContext_->PSSetSamplers(0, 1, linearSampler_.GetAddressOf());
+    d3dContext_->RSSetState(rasterizerState_.Get());
 
-    hr = swapChain_->Present(0, 0);
-    if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) {
-        reusableBackBuffer_.Reset();
+    for (auto& target : outputs_) {
+        if (!target.occluded) {
+            BlitToSingleTargetLocked(target);
+        }
+    }
+
+    // Unbind SRV & RTV immediately after pass so next TransferVideoFrame has no resource read/write hazard.
+    ID3D11ShaderResourceView* nullSrv = nullptr;
+    d3dContext_->PSSetShaderResources(0, 1, &nullSrv);
+    d3dContext_->OMSetRenderTargets(0, nullptr, nullptr);
+}
+
+void MediaEnginePlayer::BlitToSingleTargetLocked(OutputTarget& target) {
+    if (!target.swapChain || !target.rtv || target.width == 0 || target.height == 0) {
+        return;
+    }
+
+    const bool cropMode = fillModeCrop_.load(std::memory_order_acquire);
+    MFVideoNormalizedRect uv{0.0f, 0.0f, 1.0f, 1.0f};
+
+    D3D11_VIEWPORT vp{};
+    vp.TopLeftX = 0.0f;
+    vp.TopLeftY = 0.0f;
+    vp.Width = static_cast<float>(target.width);
+    vp.Height = static_cast<float>(target.height);
+    vp.MinDepth = 0.0f;
+    vp.MaxDepth = 1.0f;
+
+    if (spanMode_) {
+        const LONG vW = std::max<LONG>(1, virtualBounds_.right - virtualBounds_.left);
+        const LONG vH = std::max<LONG>(1, virtualBounds_.bottom - virtualBounds_.top);
+        const MFVideoNormalizedRect globalUv = cropMode
+            ? ComputeCropUvRect(videoWidth_, videoHeight_, static_cast<UINT>(vW), static_cast<UINT>(vH))
+            : MFVideoNormalizedRect{0.0f, 0.0f, 1.0f, 1.0f};
+
+        const float fx0 = static_cast<float>(target.monitorRect.left - virtualBounds_.left) / static_cast<float>(vW);
+        const float fx1 = static_cast<float>(target.monitorRect.right - virtualBounds_.left) / static_cast<float>(vW);
+        const float fy0 = static_cast<float>(target.monitorRect.top - virtualBounds_.top) / static_cast<float>(vH);
+        const float fy1 = static_cast<float>(target.monitorRect.bottom - virtualBounds_.top) / static_cast<float>(vH);
+
+        const float uSpan = globalUv.right - globalUv.left;
+        const float vSpan = globalUv.bottom - globalUv.top;
+        uv.left = globalUv.left + fx0 * uSpan;
+        uv.right = globalUv.left + fx1 * uSpan;
+        uv.top = globalUv.top + fy0 * vSpan;
+        uv.bottom = globalUv.top + fy1 * vSpan;
+    } else if (cropMode) {
+        uv = ComputeCropUvRect(videoWidth_, videoHeight_, target.width, target.height);
+    } else if (videoWidth_ > 0 && videoHeight_ > 0) {
+        static constexpr float kBlack[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+        d3dContext_->ClearRenderTargetView(target.rtv.Get(), kBlack);
+        const double videoAspect = static_cast<double>(videoWidth_) / static_cast<double>(videoHeight_);
+        const double targetAspect = static_cast<double>(target.width) / static_cast<double>(target.height);
+        if (videoAspect > targetAspect) {
+            const float fitH = static_cast<float>(static_cast<double>(target.width) / videoAspect);
+            vp.TopLeftY = (vp.Height - fitH) * 0.5f;
+            vp.Height = fitH;
+        } else if (videoAspect < targetAspect) {
+            const float fitW = static_cast<float>(static_cast<double>(target.height) * videoAspect);
+            vp.TopLeftX = (vp.Width - fitW) * 0.5f;
+            vp.Width = fitW;
+        }
+    }
+
+    const BlitParamsCB cb{uv.left, uv.top, uv.right, uv.bottom};
+    d3dContext_->UpdateSubresource(blitCB_.Get(), 0, nullptr, &cb, 0, 0);
+    d3dContext_->RSSetViewports(1, &vp);
+    d3dContext_->OMSetRenderTargets(1, target.rtv.GetAddressOf(), nullptr);
+    d3dContext_->Draw(3, 0);
+
+    const HRESULT hr = target.swapChain->Present(0, 0);
+    if (IsDeviceRemovedHr(hr)) {
         deviceLost_.store(true, std::memory_order_release);
     }
 }
@@ -643,7 +930,7 @@ void MediaEnginePlayer::RenderThreadMain() {
                 std::lock_guard lock(engineMutex_);
                 LONGLONG pts = 0;
                 if (mediaEngine_ && mediaEngine_->OnVideoStreamTick(&pts) == S_OK) {
-                    RenderSingleFrameLocked();
+                    CaptureFrameAndBlitAllLocked();
                     prewarmFramePending_.store(false, std::memory_order_release);
                 }
             }
@@ -665,14 +952,14 @@ void MediaEnginePlayer::RenderThreadMain() {
         }
 
         std::lock_guard lock(engineMutex_);
-        if (!mediaEngine_ || !swapChain_) {
+        if (!mediaEngine_ || outputs_.empty()) {
             continue;
         }
 
         LONGLONG pts = 0;
         const HRESULT tickHr = mediaEngine_->OnVideoStreamTick(&pts);
         if (tickHr == S_OK) {
-            RenderSingleFrameLocked();
+            CaptureFrameAndBlitAllLocked();
         } else if (mediaEngine_->IsEnded()) {
             mediaEngine_->SetCurrentTime(0.0);
             mediaEngine_->Play();

@@ -4,6 +4,7 @@
 #include <dwmapi.h>
 #include <shellapi.h>
 
+#include <algorithm>
 #include <cwchar>
 
 namespace velodesk {
@@ -13,6 +14,10 @@ struct DefViewSearch {
     HWND owner = nullptr;
     HWND defView = nullptr;
 };
+
+[[nodiscard]] bool RectEquals(const RECT& a, const RECT& b) noexcept {
+    return a.left == b.left && a.top == b.top && a.right == b.right && a.bottom == b.bottom;
+}
 
 [[nodiscard]] bool IsWindowClass(HWND hwnd, const wchar_t* clsName) noexcept {
     if (!hwnd) return false;
@@ -29,6 +34,38 @@ BOOL CALLBACK EnumDefViewProc(HWND hwnd, LPARAM lParam) noexcept {
         search->defView = def;
         return FALSE;
     }
+    return TRUE;
+}
+
+BOOL CALLBACK EnumMonitorsProc(HMONITOR hMon, HDC /*hdc*/, LPRECT /*prc*/, LPARAM lParam) {
+    auto* out = reinterpret_cast<std::vector<MonitorDescriptor>*>(lParam);
+    MONITORINFOEXW mi{};
+    mi.cbSize = sizeof(mi);
+    if (!::GetMonitorInfoW(hMon, &mi)) {
+        return TRUE;
+    }
+
+    const LONG w = mi.rcMonitor.right - mi.rcMonitor.left;
+    const LONG h = mi.rcMonitor.bottom - mi.rcMonitor.top;
+    if (w <= 0 || h <= 0) {
+        return TRUE;
+    }
+
+    MonitorDescriptor desc;
+    desc.hMonitor = hMon;
+    desc.deviceName = mi.szDevice;
+    desc.monitorRect = mi.rcMonitor;
+    desc.isPrimary = (mi.dwFlags & MONITORINFOF_PRIMARY) != 0;
+
+    DISPLAY_DEVICEW dd{};
+    dd.cb = sizeof(dd);
+    if (::EnumDisplayDevicesW(mi.szDevice, 0, &dd, 0) && dd.DeviceID[0] != L'\0') {
+        desc.monitorKey = dd.DeviceID;
+    } else {
+        desc.monitorKey = mi.szDevice;
+    }
+
+    out->push_back(std::move(desc));
     return TRUE;
 }
 
@@ -133,7 +170,10 @@ BOOL CALLBACK EnumDefViewProc(HWND hwnd, LPARAM lParam) noexcept {
 }
 
 void ApplyAttachmentAndGeometry(DesktopSurfaceInfo& info) noexcept {
-    info.screenRect = DesktopHook::ComputePrimaryMonitorRect();
+    if (!info.wallpaperHwnd || !::IsWindow(info.wallpaperHwnd) || !info.parentHwnd) {
+        return;
+    }
+
     const LONG width = info.screenRect.right - info.screenRect.left;
     const LONG height = info.screenRect.bottom - info.screenRect.top;
 
@@ -181,23 +221,13 @@ void ApplyAttachmentAndGeometry(DesktopSurfaceInfo& info) noexcept {
     ::ShowWindow(info.wallpaperHwnd, SW_SHOWNOACTIVATE);
 }
 
-}  // namespace
-
-RECT DesktopHook::ComputePrimaryMonitorRect() noexcept {
-    const int w = ::GetSystemMetrics(SM_CXSCREEN);
-    const int h = ::GetSystemMetrics(SM_CYSCREEN);
-    return RECT{0, 0, w > 0 ? w : 1920, h > 0 ? h : 1080};
-}
-
-bool DesktopHook::CreateRenderWindow(
+[[nodiscard]] bool CreatePopupRenderWindow(
     HINSTANCE hInstance,
     WNDPROC wndProc,
     void* userData,
+    const MonitorDescriptor& mon,
     DesktopSurfaceInfo& outInfo,
     std::wstring* outError) {
-
-    outInfo = DesktopSurfaceInfo{};
-    outInfo.screenRect = ComputePrimaryMonitorRect();
 
     WNDCLASSEXW wc{};
     wc.cbSize = sizeof(wc);
@@ -210,16 +240,16 @@ bool DesktopHook::CreateRenderWindow(
         return false;
     }
 
-    const int width = outInfo.screenRect.right - outInfo.screenRect.left;
-    const int height = outInfo.screenRect.bottom - outInfo.screenRect.top;
+    const int width = mon.monitorRect.right - mon.monitorRect.left;
+    const int height = mon.monitorRect.bottom - mon.monitorRect.top;
 
     HWND hwnd = ::CreateWindowExW(
         WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT,
         kRenderWindowClass,
         L"VeloDesk Render Surface",
         WS_POPUP,
-        outInfo.screenRect.left,
-        outInfo.screenRect.top,
+        mon.monitorRect.left,
+        mon.monitorRect.top,
         width,
         height,
         nullptr,
@@ -232,13 +262,146 @@ bool DesktopHook::CreateRenderWindow(
         return false;
     }
 
+    outInfo = DesktopSurfaceInfo{};
+    outInfo.monitorKey = mon.monitorKey;
+    outInfo.deviceName = mon.deviceName;
     outInfo.wallpaperHwnd = hwnd;
+    outInfo.screenRect = mon.monitorRect;
+    outInfo.isPrimary = mon.isPrimary;
     return true;
 }
 
-bool DesktopHook::TryAttachToDesktop(DesktopSurfaceInfo& info) {
-    if (!info.wallpaperHwnd || !::IsWindow(info.wallpaperHwnd)) {
-        return false;
+}  // namespace
+
+std::vector<MonitorDescriptor> DesktopHook::EnumerateMonitors() {
+    std::vector<MonitorDescriptor> monitors;
+    ::EnumDisplayMonitors(nullptr, nullptr, EnumMonitorsProc, reinterpret_cast<LPARAM>(&monitors));
+
+    if (monitors.empty()) {
+        MonitorDescriptor fallback;
+        fallback.monitorKey = L"PRIMARY";
+        fallback.deviceName = L"\\\\.\\DISPLAY1";
+        fallback.monitorRect = ComputePrimaryMonitorRect();
+        fallback.isPrimary = true;
+        monitors.push_back(std::move(fallback));
+    }
+
+    // Order monitors visually left-to-right (top-to-bottom tie-breaker) to match physical desk layout.
+    std::sort(monitors.begin(), monitors.end(), [](const MonitorDescriptor& a, const MonitorDescriptor& b) {
+        if (a.monitorRect.left != b.monitorRect.left) {
+            return a.monitorRect.left < b.monitorRect.left;
+        }
+        if (a.monitorRect.top != b.monitorRect.top) {
+            return a.monitorRect.top < b.monitorRect.top;
+        }
+        return a.deviceName < b.deviceName;
+    });
+
+    // Deduplicate monitorKey if a virtual driver reports identical DeviceIDs across outputs.
+    for (size_t i = 0; i < monitors.size(); ++i) {
+        for (size_t j = 0; j < i; ++j) {
+            if (monitors[i].monitorKey == monitors[j].monitorKey) {
+                monitors[i].monitorKey += L"#" + monitors[i].deviceName;
+                break;
+            }
+        }
+        monitors[i].friendlyLabel = L"M\u00e0n " + std::to_wstring(i + 1);
+        if (monitors[i].isPrimary) {
+            monitors[i].friendlyLabel += L" \u2605";
+        }
+    }
+
+    return monitors;
+}
+
+RECT DesktopHook::ComputePrimaryMonitorRect() noexcept {
+    const int w = ::GetSystemMetrics(SM_CXSCREEN);
+    const int h = ::GetSystemMetrics(SM_CYSCREEN);
+    return RECT{0, 0, w > 0 ? w : 1920, h > 0 ? h : 1080};
+}
+
+RECT DesktopHook::ComputeVirtualBounds(const std::vector<MonitorDescriptor>& monitors) noexcept {
+    if (monitors.empty()) {
+        return ComputePrimaryMonitorRect();
+    }
+    RECT bounds = monitors[0].monitorRect;
+    for (size_t i = 1; i < monitors.size(); ++i) {
+        bounds.left = std::min(bounds.left, monitors[i].monitorRect.left);
+        bounds.top = std::min(bounds.top, monitors[i].monitorRect.top);
+        bounds.right = std::max(bounds.right, monitors[i].monitorRect.right);
+        bounds.bottom = std::max(bounds.bottom, monitors[i].monitorRect.bottom);
+    }
+    return bounds;
+}
+
+bool DesktopHook::SyncRenderWindows(
+    HINSTANCE hInstance,
+    WNDPROC wndProc,
+    void* userData,
+    const std::vector<MonitorDescriptor>& desiredMonitors,
+    std::vector<DesktopSurfaceInfo>& surfaces,
+    bool& outChanged,
+    std::wstring* outError) {
+
+    outChanged = false;
+    std::vector<DesktopSurfaceInfo> nextSurfaces;
+    nextSurfaces.reserve(desiredMonitors.size());
+
+    // Reuse existing windows matching monitorKey so D3D11 SwapChains stay intact on unchanged outputs.
+    std::vector<bool> consumed(surfaces.size(), false);
+    for (const auto& mon : desiredMonitors) {
+        size_t matchIdx = surfaces.size();
+        for (size_t i = 0; i < surfaces.size(); ++i) {
+            if (!consumed[i] && surfaces[i].monitorKey == mon.monitorKey &&
+                surfaces[i].wallpaperHwnd && ::IsWindow(surfaces[i].wallpaperHwnd)) {
+                matchIdx = i;
+                break;
+            }
+        }
+
+        if (matchIdx < surfaces.size()) {
+            consumed[matchIdx] = true;
+            DesktopSurfaceInfo existing = std::move(surfaces[matchIdx]);
+            existing.deviceName = mon.deviceName;
+            existing.isPrimary = mon.isPrimary;
+            if (!RectEquals(existing.screenRect, mon.monitorRect)) {
+                existing.screenRect = mon.monitorRect;
+                outChanged = true;
+            }
+            nextSurfaces.push_back(std::move(existing));
+        } else {
+            DesktopSurfaceInfo created;
+            if (!CreatePopupRenderWindow(hInstance, wndProc, userData, mon, created, outError)) {
+                // Clean up any newly created windows on error while leaving caller clean.
+                for (auto& s : nextSurfaces) {
+                    if (s.wallpaperHwnd && ::IsWindow(s.wallpaperHwnd)) {
+                        ::DestroyWindow(s.wallpaperHwnd);
+                    }
+                }
+                surfaces.clear();
+                return false;
+            }
+            outChanged = true;
+            nextSurfaces.push_back(std::move(created));
+        }
+    }
+
+    for (size_t i = 0; i < surfaces.size(); ++i) {
+        if (!consumed[i]) {
+            if (surfaces[i].wallpaperHwnd && ::IsWindow(surfaces[i].wallpaperHwnd)) {
+                ::DestroyWindow(surfaces[i].wallpaperHwnd);
+            }
+            outChanged = true;
+        }
+    }
+
+    surfaces = std::move(nextSurfaces);
+    return true;
+}
+
+bool DesktopHook::TryAttachAllToDesktop(std::vector<DesktopSurfaceInfo>& surfaces) {
+    if (surfaces.empty()) {
+        return true;
     }
 
     HWND progman = nullptr;
@@ -249,85 +412,134 @@ bool DesktopHook::TryAttachToDesktop(DesktopSurfaceInfo& info) {
         return false;
     }
 
-    if (::GetParent(info.wallpaperHwnd) != parent) {
-        if (::SetParent(info.wallpaperHwnd, parent) == nullptr && ::GetLastError() != 0) {
+    for (auto& info : surfaces) {
+        if (!info.wallpaperHwnd || !::IsWindow(info.wallpaperHwnd)) {
             return false;
         }
+        if (::GetParent(info.wallpaperHwnd) != parent) {
+            ::SetLastError(0);
+            if (::SetParent(info.wallpaperHwnd, parent) == nullptr && ::GetLastError() != 0) {
+                return false;
+            }
+        }
+        info.progmanHwnd = progman;
+        info.defViewHwnd = defView;
+        info.parentHwnd = parent;
+        info.mode = mode;
+        info.attached = true;
+        ApplyAttachmentAndGeometry(info);
     }
 
-    info.progmanHwnd = progman;
-    info.defViewHwnd = defView;
-    info.parentHwnd = parent;
-    info.mode = mode;
-    info.attached = true;
-
-    ApplyAttachmentAndGeometry(info);
     return true;
 }
 
-bool DesktopHook::EnsureAttachedAndSized(DesktopSurfaceInfo& info, bool& outResized) {
-    outResized = false;
-    if (!info.wallpaperHwnd || !::IsWindow(info.wallpaperHwnd)) {
-        return false;
-    }
+bool DesktopHook::EnsureAllAttachedAndSized(
+    const std::vector<MonitorDescriptor>& desiredMonitors,
+    std::vector<DesktopSurfaceInfo>& surfaces,
+    bool& outGeometryOrSetChanged) {
 
-    const RECT desired = ComputePrimaryMonitorRect();
-    const bool sizeChanged =
-        desired.right != info.screenRect.right || desired.bottom != info.screenRect.bottom;
-    const bool parentInvalid =
-        !info.attached || !info.parentHwnd || !::IsWindow(info.parentHwnd) ||
-        ::GetParent(info.wallpaperHwnd) != info.parentHwnd;
-
-    if (!sizeChanged && !parentInvalid) {
+    outGeometryOrSetChanged = false;
+    if (surfaces.empty()) {
         return true;
     }
 
-    if (parentInvalid) {
-        if (!TryAttachToDesktop(info)) {
+    bool needReattach = false;
+    bool needReposition = false;
+
+    for (auto& info : surfaces) {
+        if (!info.wallpaperHwnd || !::IsWindow(info.wallpaperHwnd)) {
             return false;
         }
-        outResized = sizeChanged;
-        return true;
+
+        const auto monIt = std::find_if(desiredMonitors.begin(), desiredMonitors.end(), [&](const MonitorDescriptor& m) {
+            return m.monitorKey == info.monitorKey;
+        });
+        if (monIt == desiredMonitors.end()) {
+            outGeometryOrSetChanged = true;
+            return false;
+        }
+
+        if (!RectEquals(info.screenRect, monIt->monitorRect)) {
+            info.screenRect = monIt->monitorRect;
+            outGeometryOrSetChanged = true;
+            needReposition = true;
+        }
+
+        RECT actualScreenRect{};
+        if (::GetWindowRect(info.wallpaperHwnd, &actualScreenRect) &&
+            !RectEquals(actualScreenRect, info.screenRect)) {
+            needReposition = true;
+            if ((actualScreenRect.right - actualScreenRect.left) != (info.screenRect.right - info.screenRect.left) ||
+                (actualScreenRect.bottom - actualScreenRect.top) != (info.screenRect.bottom - info.screenRect.top)) {
+                outGeometryOrSetChanged = true;
+            }
+        }
+
+        if (!info.attached || !info.parentHwnd || !::IsWindow(info.parentHwnd) ||
+            ::GetParent(info.wallpaperHwnd) != info.parentHwnd) {
+            needReattach = true;
+        }
     }
 
-    ApplyAttachmentAndGeometry(info);
-    outResized = sizeChanged;
+    if (needReattach) {
+        return TryAttachAllToDesktop(surfaces);
+    }
+    if (needReposition) {
+        for (auto& info : surfaces) {
+            ApplyAttachmentAndGeometry(info);
+        }
+    }
     return true;
 }
 
-void DesktopHook::DestroyRenderWindow(DesktopSurfaceInfo& info) {
-    if (info.wallpaperHwnd && ::IsWindow(info.wallpaperHwnd)) {
-        ::DestroyWindow(info.wallpaperHwnd);
+void DesktopHook::DestroyAllRenderWindows(std::vector<DesktopSurfaceInfo>& surfaces) {
+    for (auto& info : surfaces) {
+        if (info.wallpaperHwnd && ::IsWindow(info.wallpaperHwnd)) {
+            ::DestroyWindow(info.wallpaperHwnd);
+        }
     }
-    info = DesktopSurfaceInfo{};
+    surfaces.clear();
 }
 
-bool DesktopHook::IsFullscreenForegroundApp(HWND wallpaperHwnd) noexcept {
+FullscreenEvaluation DesktopHook::EvaluateFullscreen(const std::vector<DesktopSurfaceInfo>& surfaces) noexcept {
+    FullscreenEvaluation eval;
+
     QUERY_USER_NOTIFICATION_STATE quns = QUNS_ACCEPTS_NOTIFICATIONS;
     if (SUCCEEDED(::SHQueryUserNotificationState(&quns))) {
         if (quns == QUNS_RUNNING_D3D_FULL_SCREEN || quns == QUNS_PRESENTATION_MODE) {
-            return true;
+            eval.globalExclusiveFullscreen = true;
+            eval.anyMonitorFullscreen = true;
+            for (const auto& s : surfaces) {
+                eval.occludedMonitorKeys.insert(s.monitorKey);
+            }
+            return eval;
         }
     }
 
     HWND fg = ::GetForegroundWindow();
-    if (!fg || fg == wallpaperHwnd || fg == ::GetDesktopWindow() || fg == ::GetShellWindow()) {
-        return false;
+    if (!fg || fg == ::GetDesktopWindow() || fg == ::GetShellWindow()) {
+        return eval;
+    }
+
+    for (const auto& s : surfaces) {
+        if (fg == s.wallpaperHwnd) {
+            return eval;
+        }
     }
 
     DWORD fgPid = 0;
     ::GetWindowThreadProcessId(fg, &fgPid);
     if (fgPid == ::GetCurrentProcessId()) {
-        return false;
+        return eval;
     }
 
     if (!::IsWindowVisible(fg) || ::IsIconic(fg)) {
-        return false;
+        return eval;
     }
 
     DWORD cloaked = 0;
     if (SUCCEEDED(::DwmGetWindowAttribute(fg, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked != 0) {
-        return false;
+        return eval;
     }
 
     if (IsWindowClass(fg, L"Progman") ||
@@ -336,36 +548,26 @@ bool DesktopHook::IsFullscreenForegroundApp(HWND wallpaperHwnd) noexcept {
         IsWindowClass(fg, L"Shell_SecondaryTrayWnd") ||
         IsWindowClass(fg, L"NotifyIconOverflowWindow") ||
         IsWindowClass(fg, L"TaskListThumbnailWnd")) {
-        return false;
-    }
-
-    HMONITOR fgMon = ::MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
-    if (!fgMon) {
-        return false;
-    }
-
-    if (wallpaperHwnd && ::IsWindow(wallpaperHwnd)) {
-        HMONITOR wpMon = ::MonitorFromWindow(wallpaperHwnd, MONITOR_DEFAULTTOPRIMARY);
-        if (wpMon && fgMon != wpMon) {
-            return false;
-        }
-    }
-
-    MONITORINFO mi{};
-    mi.cbSize = sizeof(mi);
-    if (!::GetMonitorInfoW(fgMon, &mi)) {
-        return false;
+        return eval;
     }
 
     RECT fgRect{};
     if (!::GetWindowRect(fg, &fgRect)) {
-        return false;
+        return eval;
     }
 
-    return fgRect.left <= mi.rcMonitor.left &&
-           fgRect.top <= mi.rcMonitor.top &&
-           fgRect.right >= mi.rcMonitor.right &&
-           fgRect.bottom >= mi.rcMonitor.bottom;
+    // Determine exact monitor(s) occluded by the fullscreen window (handles single-monitor AND multi-monitor fullscreen).
+    for (const auto& s : surfaces) {
+        if (fgRect.left <= s.screenRect.left &&
+            fgRect.top <= s.screenRect.top &&
+            fgRect.right >= s.screenRect.right &&
+            fgRect.bottom >= s.screenRect.bottom) {
+            eval.occludedMonitorKeys.insert(s.monitorKey);
+            eval.anyMonitorFullscreen = true;
+        }
+    }
+
+    return eval;
 }
 
 bool DesktopHook::IsOnBatteryPower() noexcept {

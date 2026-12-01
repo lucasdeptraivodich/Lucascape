@@ -445,12 +445,37 @@ const GuiWindow::ThumbEntry* GuiWindow::GetOrLoadThumbnail(const std::wstring& i
     return ok ? &insertedIt->second : nullptr;
 }
 
-void GuiWindow::ComputeLayout(const AppConfig& cfg) {
+void GuiWindow::ComputeLayout(const AppConfig& cfg, const RuntimeStatus& st) {
     const float pad = 24.0f;
     const float headerH = 60.0f;
     const float dockH = 110.0f;
 
-    addBtnRect_ = D2D1::RectF(dipWidth_ - pad - 166.0f, 13.0f, dipWidth_ - pad, 49.0f);
+    addBtnRect_ = D2D1::RectF(dipWidth_ - pad - 158.0f, 13.0f, dipWidth_ - pad, 49.0f);
+    modeBtnRect_ = D2D1::RectF(286.0f, 17.0f, 450.0f, 45.0f);
+
+    monitorChipRects_.clear();
+    monitorPowerRect_ = {};
+    hasMonitorPowerBtn_ = false;
+    if (st.multiMonitorMode == MultiMonitorMode::PerMonitor && st.monitors.size() >= 2) {
+        const float maxChipsRight = addBtnRect_.left - 98.0f;
+        const float gapX = 6.0f;
+        float x = modeBtnRect_.right + 8.0f;
+        const size_t maxShown = std::min<size_t>(st.monitors.size(), 4);
+        const float avail = std::max(0.0f, maxChipsRight - x);
+        const float chipW = std::min(78.0f, (avail - gapX * static_cast<float>(maxShown - 1)) / static_cast<float>(maxShown));
+        if (chipW >= 46.0f) {
+            for (size_t i = 0; i < maxShown; ++i) {
+                monitorChipRects_.push_back(D2D1::RectF(x, 17.0f, x + chipW, 45.0f));
+                x += chipW + gapX;
+            }
+            const float pwrLeft = x + 2.0f;
+            if (pwrLeft + 80.0f <= addBtnRect_.left - 10.0f) {
+                monitorPowerRect_ = D2D1::RectF(pwrLeft, 17.0f, pwrLeft + 84.0f, 45.0f);
+                hasMonitorPowerBtn_ = true;
+            }
+        }
+    }
+
     galleryAreaRect_ = D2D1::RectF(pad, headerH + 2.0f, dipWidth_ - pad, std::max(headerH + 140.0f, dipHeight_ - dockH - 8.0f));
     dockRect_ = D2D1::RectF(0.0f, dipHeight_ - dockH, dipWidth_, dipHeight_);
 
@@ -471,6 +496,8 @@ void GuiWindow::ComputeLayout(const AppConfig& cfg) {
     maxScrollY_ = std::max(0.0f, totalContentH - viewH);
     scrollY_ = std::clamp(scrollY_, 0.0f, maxScrollY_);
 
+    const bool isPerMon = (st.multiMonitorMode == MultiMonitorMode::PerMonitor && !st.monitors.empty());
+
     for (int i = 0; i < cardCount; ++i) {
         const int r = i / cols;
         const int c = i % cols;
@@ -488,7 +515,33 @@ void GuiWindow::ComputeLayout(const AppConfig& cfg) {
         FormatCardDisplayInfo(src.name, cl.name, cl.resolutionBadge);
         cl.thumbPath = src.thumbPath;
         cl.isLivePhoto = src.isLivePhoto;
-        cl.active = (!cfg.activeId.empty() && src.id == cfg.activeId);
+
+        if (isPerMon) {
+            std::wstring monNums;
+            for (size_t mi = 0; mi < st.monitors.size(); ++mi) {
+                const auto& mon = st.monitors[mi];
+                if (mon.enabled && !mon.activeWallpaperId.empty() && mon.activeWallpaperId == cl.id) {
+                    if (!monNums.empty()) {
+                        monNums += L" \u00b7 ";
+                    }
+                    monNums += std::to_wstring(mi + 1);
+                    if (mi == st.selectedMonitorIndex) {
+                        cl.activeOnSelectedMonitor = true;
+                    }
+                }
+            }
+            if (!monNums.empty()) {
+                cl.active = true;
+                cl.activeBadge = L"M\u00c0N " + monNums;
+            }
+        } else {
+            cl.active = (!cfg.activeId.empty() && src.id == cfg.activeId);
+            cl.activeOnSelectedMonitor = cl.active;
+            if (cl.active) {
+                cl.activeBadge = L"\u0110ANG D\u00d9NG";
+            }
+        }
+
         cl.isFileMissing = callbacks_.isWallpaperMissing ? callbacks_.isWallpaperMissing(cl.id) : false;
         cards_.push_back(std::move(cl));
     }
@@ -515,13 +568,26 @@ void GuiWindow::ComputeLayout(const AppConfig& cfg) {
     toggleFullscreenRect_ = D2D1::RectF(pad + colW + colGap, topY, dipWidth_ - pad, topY + rowH);
     toggleBatteryRect_ = D2D1::RectF(pad, botY, pad + colW, botY + rowH);
     toggleLockSyncRect_ = D2D1::RectF(pad + colW + colGap, botY, dipWidth_ - pad, botY + rowH);
+
+    hasFullscreenScopeRect_ = st.pauseOnFullscreen;
+    if (hasFullscreenScopeRect_) {
+        const float pillX = toggleFullscreenRect_.right - 12.0f - 38.0f;
+        fullscreenScopeRect_ = D2D1::RectF(
+            pillX - 114.0f,
+            toggleFullscreenRect_.top + 7.0f,
+            pillX - 10.0f,
+            toggleFullscreenRect_.bottom - 7.0f);
+    } else {
+        fullscreenScopeRect_ = {};
+    }
 }
 
 void GuiWindow::DrawToggleSwitch(
     const D2D1_RECT_F& rowRect,
     const wchar_t* title,
     bool checked,
-    bool hovered) {
+    bool hovered,
+    float extraRightReserve) {
 
     brush_->SetColor(HexColor(hovered ? 0x1D2636 : 0x161D29));
     renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(rowRect, 10.0f, 10.0f), brush_.Get());
@@ -544,7 +610,11 @@ void GuiWindow::DrawToggleSwitch(
     brush_->SetColor(HexColor(0xFFFFFF));
     renderTarget_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(knobCx, knobCy), knobR, knobR), brush_.Get());
 
-    const D2D1_RECT_F textRect = D2D1::RectF(rowRect.left + 14.0f, rowRect.top, pillRect.left - 10.0f, rowRect.bottom);
+    const D2D1_RECT_F textRect = D2D1::RectF(
+        rowRect.left + 14.0f,
+        rowRect.top,
+        std::max(rowRect.left + 40.0f, pillRect.left - 10.0f - extraRightReserve),
+        rowRect.bottom);
     brush_->SetColor(HexColor(0xE2E8F0));
     renderTarget_->DrawTextW(title, static_cast<UINT32>(::wcslen(title)), switchFormat_.Get(), textRect, brush_.Get());
 }
@@ -556,7 +626,7 @@ void GuiWindow::Render() {
 
     const AppConfig cfg = callbacks_.queryConfig ? callbacks_.queryConfig() : AppConfig{};
     const RuntimeStatus st = callbacks_.queryStatus ? callbacks_.queryStatus() : RuntimeStatus{};
-    ComputeLayout(cfg);
+    ComputeLayout(cfg, st);
 
     renderTarget_->BeginDraw();
     renderTarget_->Clear(HexColor(kColorBgCanvas));
@@ -567,7 +637,7 @@ void GuiWindow::Render() {
     brush_->SetColor(HexColor(0xF8FAFC));
     renderTarget_->DrawTextW(
         kTitle.data(), static_cast<UINT32>(kTitle.size()),
-        titleFormat_.Get(), D2D1::RectF(pad, 13.0f, 145.0f, 49.0f), brush_.Get());
+        titleFormat_.Get(), D2D1::RectF(pad, 13.0f, 136.0f, 49.0f), brush_.Get());
 
     const wchar_t* badgeText = L"CH\u1edc PH\u00c1T";
     uint32_t badgeHex = 0x64748B;
@@ -600,19 +670,19 @@ void GuiWindow::Render() {
         badgeHex = 0x38BDF8;
     }
 
-    const D2D1_RECT_F statusPill = D2D1::RectF(140.0f, 20.0f, 296.0f, 42.0f);
+    const D2D1_RECT_F statusPill = D2D1::RectF(136.0f, 20.0f, 276.0f, 42.0f);
     brush_->SetColor(HexColor(badgeHex, 0.16f));
     renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(statusPill, 11.0f, 11.0f), brush_.Get());
     brush_->SetColor(HexColor(badgeHex, 0.70f));
     renderTarget_->DrawRoundedRectangle(D2D1::RoundedRect(statusPill, 11.0f, 11.0f), brush_.Get(), 1.0f);
     brush_->SetColor(HexColor(badgeHex));
-    renderTarget_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(statusPill.left + 14.0f, 31.0f), 3.5f, 3.5f), brush_.Get());
-    const D2D1_RECT_F pillTextRect = D2D1::RectF(statusPill.left + 16.0f, statusPill.top, statusPill.right - 6.0f, statusPill.bottom);
+    renderTarget_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(statusPill.left + 13.0f, 31.0f), 3.5f, 3.5f), brush_.Get());
+    const D2D1_RECT_F pillTextRect = D2D1::RectF(statusPill.left + 15.0f, statusPill.top, statusPill.right - 6.0f, statusPill.bottom);
     brush_->SetColor(HexColor(badgeHex == kColorCyan ? kColorCyanText : badgeHex));
     renderTarget_->DrawTextW(badgeText, static_cast<UINT32>(::wcslen(badgeText)), badgeFormat_.Get(), pillTextRect, brush_.Get());
 
     if (!noticeText_.empty()) {
-        const D2D1_RECT_F noticeRect = D2D1::RectF(statusPill.right + 12.0f, 17.0f, addBtnRect_.left - 14.0f, 45.0f);
+        const D2D1_RECT_F noticeRect = D2D1::RectF(statusPill.right + 10.0f, 17.0f, addBtnRect_.left - 12.0f, 45.0f);
         if (noticeRect.right > noticeRect.left + 80.0f) {
             brush_->SetColor(HexColor(kColorCyan, 0.14f));
             renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(noticeRect, 9.0f, 9.0f), brush_.Get());
@@ -625,6 +695,66 @@ void GuiWindow::Render() {
                 subtitleFormat_.Get(),
                 D2D1::RectF(noticeRect.left + 10.0f, noticeRect.top, noticeRect.right - 10.0f, noticeRect.bottom),
                 brush_.Get());
+        }
+    } else {
+        const wchar_t* modeText = L"Ch\u1ebf \u0111\u1ed9: \u0110\u1ed3ng b\u1ed9";
+        switch (st.multiMonitorMode) {
+            case MultiMonitorMode::Span:
+                modeText = L"Ch\u1ebf \u0111\u1ed9: N\u1ed1i d\u00e0i";
+                break;
+            case MultiMonitorMode::PerMonitor:
+                modeText = L"Ch\u1ebf \u0111\u1ed9: T\u1eebng m\u00e0n";
+                break;
+            case MultiMonitorMode::PrimaryOnly:
+                modeText = L"Ch\u1ebf \u0111\u1ed9: Ch\u1ec9 ch\u00ednh";
+                break;
+            case MultiMonitorMode::SyncAll:
+            default:
+                break;
+        }
+        const bool modeHovered = (hoverTarget_ == HitTarget::MultiMonitorModeBtn);
+        brush_->SetColor(HexColor(modeHovered ? 0x1D2636 : 0x141B26));
+        renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(modeBtnRect_, 9.0f, 9.0f), brush_.Get());
+        brush_->SetColor(HexColor(modeHovered ? kColorCyanHover : kColorCyan, 0.55f));
+        renderTarget_->DrawRoundedRectangle(D2D1::RoundedRect(modeBtnRect_, 9.0f, 9.0f), brush_.Get(), 1.0f);
+        brush_->SetColor(HexColor(0xE2E8F0));
+        renderTarget_->DrawTextW(modeText, static_cast<UINT32>(::wcslen(modeText)), smallFormat_.Get(), modeBtnRect_, brush_.Get());
+
+        for (size_t i = 0; i < monitorChipRects_.size() && i < st.monitors.size(); ++i) {
+            const auto& chipRect = monitorChipRects_[i];
+            const auto& mon = st.monitors[i];
+            const bool selected = (i == st.selectedMonitorIndex);
+            const bool hovered = (hoverTarget_ == HitTarget::MonitorChip && hoverItemIdx_ == static_cast<int>(i));
+
+            if (selected) {
+                brush_->SetColor(HexColor(hovered ? kColorCyanHover : kColorCyan));
+                renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(chipRect, 9.0f, 9.0f), brush_.Get());
+                brush_->SetColor(HexColor(0x041319));
+            } else {
+                brush_->SetColor(HexColor(hovered ? 0x1D2636 : 0x141B26));
+                renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(chipRect, 9.0f, 9.0f), brush_.Get());
+                brush_->SetColor(HexColor(hovered ? kColorCyan : kColorBorderSubtle));
+                renderTarget_->DrawRoundedRectangle(D2D1::RoundedRect(chipRect, 9.0f, 9.0f), brush_.Get(), 1.0f);
+                brush_->SetColor(HexColor(mon.enabled ? 0xCBD5E1 : 0x64748B));
+            }
+            renderTarget_->DrawTextW(
+                mon.friendlyLabel.c_str(),
+                static_cast<UINT32>(mon.friendlyLabel.size()),
+                badgeFormat_.Get(),
+                chipRect,
+                brush_.Get());
+        }
+
+        if (hasMonitorPowerBtn_ && st.selectedMonitorIndex < st.monitors.size()) {
+            const bool monEnabled = st.monitors[st.selectedMonitorIndex].enabled;
+            const bool pwrHover = (hoverTarget_ == HitTarget::MonitorPowerToggleBtn);
+            brush_->SetColor(HexColor(monEnabled ? (pwrHover ? 0x16313B : 0x11252D) : (pwrHover ? 0x261B22 : 0x1B1419)));
+            renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(monitorPowerRect_, 9.0f, 9.0f), brush_.Get());
+            brush_->SetColor(HexColor(monEnabled ? kColorCyan : 0xEF4444, 0.55f));
+            renderTarget_->DrawRoundedRectangle(D2D1::RoundedRect(monitorPowerRect_, 9.0f, 9.0f), brush_.Get(), 1.0f);
+            brush_->SetColor(HexColor(monEnabled ? kColorCyanText : 0xFCA5A5));
+            const wchar_t* pwrText = monEnabled ? L"\u0110ang b\u1eadt" : L"\u0110ang t\u1eaft";
+            renderTarget_->DrawTextW(pwrText, static_cast<UINT32>(::wcslen(pwrText)), badgeFormat_.Get(), monitorPowerRect_, brush_.Get());
         }
     }
 
@@ -664,19 +794,22 @@ void GuiWindow::Render() {
                 continue;
             }
 
-            const bool isCardHovered = (hoverCardIdx_ == i &&
+            const bool isCardHovered = (hoverItemIdx_ == i &&
                 (hoverTarget_ == HitTarget::Card || hoverTarget_ == HitTarget::CardDelete));
 
             brush_->SetColor(HexColor(card.active ? kColorCardActiveBg : (isCardHovered ? kColorCardHover : kColorCardBg)));
             renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(card.cardRect, 12.0f, 12.0f), brush_.Get());
 
             if (card.active) {
-                brush_->SetColor(HexColor(kColorCyan, 0.25f));
-                const D2D1_RECT_F glowRect = D2D1::RectF(
-                    card.cardRect.left - 1.5f, card.cardRect.top - 1.5f,
-                    card.cardRect.right + 1.5f, card.cardRect.bottom + 1.5f);
-                renderTarget_->DrawRoundedRectangle(D2D1::RoundedRect(glowRect, 13.5f, 13.5f), brush_.Get(), 3.0f);
-                brush_->SetColor(HexColor(kColorCyan));
+                const uint32_t activeStroke = card.activeOnSelectedMonitor ? kColorCyan : kColorCyanDark;
+                if (card.activeOnSelectedMonitor) {
+                    brush_->SetColor(HexColor(kColorCyan, 0.25f));
+                    const D2D1_RECT_F glowRect = D2D1::RectF(
+                        card.cardRect.left - 1.5f, card.cardRect.top - 1.5f,
+                        card.cardRect.right + 1.5f, card.cardRect.bottom + 1.5f);
+                    renderTarget_->DrawRoundedRectangle(D2D1::RoundedRect(glowRect, 13.5f, 13.5f), brush_.Get(), 3.0f);
+                }
+                brush_->SetColor(HexColor(activeStroke));
                 renderTarget_->DrawRoundedRectangle(D2D1::RoundedRect(card.cardRect, 12.0f, 12.0f), brush_.Get(), 2.0f);
             } else {
                 brush_->SetColor(HexColor(isCardHovered ? kColorBorderHover : kColorBorderSubtle));
@@ -702,15 +835,20 @@ void GuiWindow::Render() {
             brush_->SetColor(HexColor(0xFFFFFF, 0.08f));
             renderTarget_->DrawRoundedRectangle(D2D1::RoundedRect(card.thumbRect, 8.0f, 8.0f), brush_.Get(), 1.0f);
 
-            if (card.active) {
+            if (card.active && !card.activeBadge.empty()) {
+                const float tagW = std::clamp(20.0f + static_cast<float>(card.activeBadge.size()) * 7.2f, 64.0f, 132.0f);
                 const D2D1_RECT_F activeTag = D2D1::RectF(
                     card.thumbRect.left + 8.0f, card.thumbRect.top + 8.0f,
-                    card.thumbRect.left + 86.0f, card.thumbRect.top + 26.0f);
-                brush_->SetColor(HexColor(kColorCyanDark, 0.94f));
+                    card.thumbRect.left + 8.0f + tagW, card.thumbRect.top + 26.0f);
+                brush_->SetColor(HexColor(card.activeOnSelectedMonitor ? kColorCyanDark : 0x1E293B, 0.94f));
                 renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(activeTag, 6.0f, 6.0f), brush_.Get());
                 brush_->SetColor(HexColor(0xFFFFFF));
-                constexpr std::wstring_view kActive = L"\u0110ANG D\u00d9NG";
-                renderTarget_->DrawTextW(kActive.data(), static_cast<UINT32>(kActive.size()), badgeFormat_.Get(), activeTag, brush_.Get());
+                renderTarget_->DrawTextW(
+                    card.activeBadge.c_str(),
+                    static_cast<UINT32>(card.activeBadge.size()),
+                    badgeFormat_.Get(),
+                    activeTag,
+                    brush_.Get());
             }
 
             if (card.isLivePhoto) {
@@ -824,7 +962,25 @@ void GuiWindow::Render() {
         toggleFullscreenRect_,
         L"T\u1ea1m d\u1eebng khi Fullscreen",
         st.pauseOnFullscreen,
-        hoverTarget_ == HitTarget::ToggleFullscreenPause);
+        hoverTarget_ == HitTarget::ToggleFullscreenPause || hoverTarget_ == HitTarget::ToggleFullscreenScope,
+        hasFullscreenScopeRect_ ? 114.0f : 0.0f);
+
+    if (hasFullscreenScopeRect_) {
+        const bool scopeHovered = (hoverTarget_ == HitTarget::ToggleFullscreenScope);
+        const bool perMonScope = (st.fullscreenPauseScope == FullscreenPauseScope::PerMonitor);
+        brush_->SetColor(HexColor(scopeHovered ? 0x16313B : 0x10222A));
+        renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(fullscreenScopeRect_, 7.0f, 7.0f), brush_.Get());
+        brush_->SetColor(HexColor(scopeHovered ? kColorCyanHover : kColorCyan, 0.55f));
+        renderTarget_->DrawRoundedRectangle(D2D1::RoundedRect(fullscreenScopeRect_, 7.0f, 7.0f), brush_.Get(), 1.0f);
+        brush_->SetColor(HexColor(kColorCyanText));
+        const wchar_t* scopeLabel = perMonScope ? L"Ch\u1ec9 m\u00e0n b\u1ecb che" : L"T\u1ea5t c\u1ea3 m\u00e0n";
+        renderTarget_->DrawTextW(
+            scopeLabel,
+            static_cast<UINT32>(::wcslen(scopeLabel)),
+            badgeFormat_.Get(),
+            fullscreenScopeRect_,
+            brush_.Get());
+    }
     DrawToggleSwitch(
         toggleBatteryRect_,
         L"T\u1ea1m d\u1eebng khi d\u00f9ng Pin",
@@ -843,11 +999,27 @@ void GuiWindow::Render() {
     }
 }
 
-GuiWindow::HitTarget GuiWindow::HitTest(float dipX, float dipY, int* outCardIdx) const noexcept {
-    if (outCardIdx) *outCardIdx = -1;
+GuiWindow::HitTarget GuiWindow::HitTest(float dipX, float dipY, int* outItemIdx) const noexcept {
+    if (outItemIdx) *outItemIdx = -1;
 
     if (PointInRect(dipX, dipY, addBtnRect_)) return HitTarget::AddBtn;
+    if (noticeText_.empty()) {
+        if (PointInRect(dipX, dipY, modeBtnRect_)) return HitTarget::MultiMonitorModeBtn;
+        for (size_t i = 0; i < monitorChipRects_.size(); ++i) {
+            if (PointInRect(dipX, dipY, monitorChipRects_[i])) {
+                if (outItemIdx) *outItemIdx = static_cast<int>(i);
+                return HitTarget::MonitorChip;
+            }
+        }
+        if (hasMonitorPowerBtn_ && PointInRect(dipX, dipY, monitorPowerRect_)) {
+            return HitTarget::MonitorPowerToggleBtn;
+        }
+    }
+
     if (PointInRect(dipX, dipY, toggleBootRect_)) return HitTarget::ToggleInstantBoot;
+    if (hasFullscreenScopeRect_ && PointInRect(dipX, dipY, fullscreenScopeRect_)) {
+        return HitTarget::ToggleFullscreenScope;
+    }
     if (PointInRect(dipX, dipY, toggleFullscreenRect_)) return HitTarget::ToggleFullscreenPause;
     if (PointInRect(dipX, dipY, toggleBatteryRect_)) return HitTarget::ToggleBatteryPause;
     if (PointInRect(dipX, dipY, toggleLockSyncRect_)) return HitTarget::ToggleSyncLockScreen;
@@ -856,7 +1028,7 @@ GuiWindow::HitTarget GuiWindow::HitTest(float dipX, float dipY, int* outCardIdx)
         for (int i = 0; i < static_cast<int>(cards_.size()); ++i) {
             const auto& card = cards_[static_cast<size_t>(i)];
             if (PointInRect(dipX, dipY, card.cardRect)) {
-                if (outCardIdx) *outCardIdx = i;
+                if (outItemIdx) *outItemIdx = i;
                 if (PointInRect(dipX, dipY, card.deleteRect)) {
                     return HitTarget::CardDelete;
                 }
@@ -1002,9 +1174,9 @@ LRESULT GuiWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
 
             int idx = -1;
             const HitTarget hit = HitTest(dx, dy, &idx);
-            if (hit != hoverTarget_ || idx != hoverCardIdx_) {
+            if (hit != hoverTarget_ || idx != hoverItemIdx_) {
                 hoverTarget_ = hit;
-                hoverCardIdx_ = idx;
+                hoverItemIdx_ = idx;
                 Refresh();
             }
             return 0;
@@ -1012,9 +1184,9 @@ LRESULT GuiWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
 
         case WM_MOUSELEAVE:
             trackingMouseLeave_ = false;
-            if (hoverTarget_ != HitTarget::None || hoverCardIdx_ != -1) {
+            if (hoverTarget_ != HitTarget::None || hoverItemIdx_ != -1) {
                 hoverTarget_ = HitTarget::None;
-                hoverCardIdx_ = -1;
+                hoverItemIdx_ = -1;
                 Refresh();
             }
             return 0;
@@ -1038,6 +1210,23 @@ LRESULT GuiWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                 case HitTarget::DropSlot:
                     OpenMediaPickerDialog();
                     return 0;
+                case HitTarget::MultiMonitorModeBtn:
+                    if (callbacks_.onCycleMultiMonitorMode) callbacks_.onCycleMultiMonitorMode();
+                    Refresh();
+                    return 0;
+                case HitTarget::MonitorChip:
+                    if (idx >= 0 && callbacks_.onSelectTargetMonitor) {
+                        callbacks_.onSelectTargetMonitor(static_cast<size_t>(idx));
+                        Refresh();
+                    }
+                    return 0;
+                case HitTarget::MonitorPowerToggleBtn:
+                    if (callbacks_.onToggleTargetMonitorEnabled) {
+                        const RuntimeStatus st = callbacks_.queryStatus ? callbacks_.queryStatus() : RuntimeStatus{};
+                        callbacks_.onToggleTargetMonitorEnabled(st.selectedMonitorIndex);
+                        Refresh();
+                    }
+                    return 0;
                 case HitTarget::Card:
                     if (idx >= 0 && idx < static_cast<int>(cards_.size()) && callbacks_.onSelectWallpaper) {
                         callbacks_.onSelectWallpaper(cards_[static_cast<size_t>(idx)].id);
@@ -1056,6 +1245,10 @@ LRESULT GuiWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                     return 0;
                 case HitTarget::ToggleFullscreenPause:
                     if (callbacks_.onTogglePauseFullscreen) callbacks_.onTogglePauseFullscreen();
+                    Refresh();
+                    return 0;
+                case HitTarget::ToggleFullscreenScope:
+                    if (callbacks_.onToggleFullscreenScope) callbacks_.onToggleFullscreenScope();
                     Refresh();
                     return 0;
                 case HitTarget::ToggleBatteryPause:

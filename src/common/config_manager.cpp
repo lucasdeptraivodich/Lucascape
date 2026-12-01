@@ -285,6 +285,75 @@ private:
     size_t pos_ = 0;
 };
 
+struct ModeMapping {
+    MultiMonitorMode mode;
+    std::string_view name;
+};
+
+constexpr ModeMapping kMonitorModes[] = {
+    {MultiMonitorMode::SyncAll, "sync"},
+    {MultiMonitorMode::Span, "span"},
+    {MultiMonitorMode::PerMonitor, "per_monitor"},
+    {MultiMonitorMode::PrimaryOnly, "primary"},
+};
+
+[[nodiscard]] std::string_view MultiMonitorModeToString(MultiMonitorMode mode) noexcept {
+    for (const auto& m : kMonitorModes) {
+        if (m.mode == mode) return m.name;
+    }
+    return "sync";
+}
+
+[[nodiscard]] MultiMonitorMode ParseMultiMonitorMode(std::string_view value) noexcept {
+    for (const auto& m : kMonitorModes) {
+        if (m.name == value) return m.mode;
+    }
+    return MultiMonitorMode::SyncAll;
+}
+
+[[nodiscard]] std::string_view FullscreenScopeToString(FullscreenPauseScope scope) noexcept {
+    return scope == FullscreenPauseScope::AllMonitors ? "all" : "per_monitor";
+}
+
+[[nodiscard]] FullscreenPauseScope ParseFullscreenScope(std::string_view value) noexcept {
+    return value == "all" ? FullscreenPauseScope::AllMonitors : FullscreenPauseScope::PerMonitor;
+}
+
+[[nodiscard]] bool ParseMonitorBinding(JsonCursor& cur, MonitorWallpaperBinding& binding) {
+    if (!cur.Consume('{')) return false;
+    if (cur.Consume('}')) return true;
+
+    for (;;) {
+        std::string key;
+        if (!cur.ParseString(key) || !cur.Consume(':')) return false;
+
+        if (key == "monitorKey") {
+            std::string v;
+            if (!cur.ParseString(v)) return false;
+            binding.monitorKey = Utf8ToWide(v);
+        } else if (key == "wallpaperId") {
+            std::string v;
+            if (!cur.ParseString(v)) return false;
+            binding.wallpaperId = Utf8ToWide(v);
+        } else if (key == "videoPath") {
+            std::string v;
+            if (!cur.ParseString(v)) return false;
+            binding.videoPath = Utf8ToWide(v);
+        } else if (key == "thumbPath") {
+            std::string v;
+            if (!cur.ParseString(v)) return false;
+            binding.thumbPath = Utf8ToWide(v);
+        } else if (key == "disabled") {
+            if (!cur.ParseBool(binding.disabled)) return false;
+        } else {
+            if (!cur.SkipValue()) return false;
+        }
+
+        if (cur.Consume(',')) continue;
+        return cur.Consume('}');
+    }
+}
+
 [[nodiscard]] bool ParseWallpaperItem(JsonCursor& cur, WallpaperItem& item) {
     if (!cur.Consume('{')) return false;
     if (cur.Consume('}')) return true;
@@ -377,12 +446,35 @@ private:
             if (!cur.ParseBool(cfg.fillModeCrop)) return false;
         } else if (key == "pauseOnFullscreen") {
             if (!cur.ParseBool(cfg.pauseOnFullscreen)) return false;
+        } else if (key == "fullscreenPauseScope") {
+            std::string v;
+            if (!cur.ParseString(v)) return false;
+            cfg.fullscreenPauseScope = ParseFullscreenScope(v);
         } else if (key == "pauseOnBattery") {
             if (!cur.ParseBool(cfg.pauseOnBattery)) return false;
         } else if (key == "pauseOnLock") {
             if (!cur.ParseBool(cfg.pauseOnLock)) return false;
         } else if (key == "syncLockScreen") {
             if (!cur.ParseBool(cfg.syncLockScreen)) return false;
+        } else if (key == "multiMonitorMode") {
+            std::string v;
+            if (!cur.ParseString(v)) return false;
+            cfg.multiMonitorMode = ParseMultiMonitorMode(v);
+        } else if (key == "monitorBindings") {
+            if (!cur.Consume('[')) return false;
+            cfg.monitorBindings.clear();
+            if (!cur.Consume(']')) {
+                for (;;) {
+                    MonitorWallpaperBinding binding;
+                    if (!ParseMonitorBinding(cur, binding)) return false;
+                    if (!binding.monitorKey.empty()) {
+                        cfg.monitorBindings.push_back(std::move(binding));
+                    }
+                    if (cur.Consume(',')) continue;
+                    if (!cur.Consume(']')) return false;
+                    break;
+                }
+            }
         } else if (key == "library") {
             if (!cur.Consume('[')) return false;
             cfg.library.clear();
@@ -524,9 +616,25 @@ bool ConfigManager::Save(const AppConfig& config, std::wstring* outError) {
         << "  \"userPaused\": " << (config.userPaused ? "true" : "false") << ",\n"
         << "  \"fillModeCrop\": " << (config.fillModeCrop ? "true" : "false") << ",\n"
         << "  \"pauseOnFullscreen\": " << (config.pauseOnFullscreen ? "true" : "false") << ",\n"
+        << "  \"fullscreenPauseScope\": \"" << FullscreenScopeToString(config.fullscreenPauseScope) << "\",\n"
         << "  \"pauseOnBattery\": " << (config.pauseOnBattery ? "true" : "false") << ",\n"
         << "  \"pauseOnLock\": " << (config.pauseOnLock ? "true" : "false") << ",\n"
         << "  \"syncLockScreen\": " << (config.syncLockScreen ? "true" : "false") << ",\n"
+        << "  \"multiMonitorMode\": \"" << MultiMonitorModeToString(config.multiMonitorMode) << "\",\n"
+        << "  \"monitorBindings\": [\n";
+
+    for (size_t i = 0; i < config.monitorBindings.size(); ++i) {
+        const auto& b = config.monitorBindings[i];
+        oss << "    {\n"
+            << "      \"monitorKey\": \"" << EscapeJson(WideToUtf8(b.monitorKey)) << "\",\n"
+            << "      \"wallpaperId\": \"" << EscapeJson(WideToUtf8(b.wallpaperId)) << "\",\n"
+            << "      \"videoPath\": \"" << EscapeJson(WideToUtf8(b.videoPath)) << "\",\n"
+            << "      \"thumbPath\": \"" << EscapeJson(WideToUtf8(b.thumbPath)) << "\",\n"
+            << "      \"disabled\": " << (b.disabled ? "true" : "false") << "\n"
+            << "    }" << (i + 1 < config.monitorBindings.size() ? "," : "") << "\n";
+    }
+
+    oss << "  ],\n"
         << "  \"library\": [\n";
 
     for (size_t i = 0; i < config.library.size(); ++i) {

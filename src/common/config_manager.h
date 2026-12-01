@@ -15,6 +15,26 @@ struct WallpaperItem {
     bool isLivePhoto = false;
 };
 
+enum class MultiMonitorMode {
+    SyncAll = 0,
+    Span,
+    PerMonitor,
+    PrimaryOnly
+};
+
+enum class FullscreenPauseScope {
+    PerMonitor = 0,
+    AllMonitors
+};
+
+struct MonitorWallpaperBinding {
+    std::wstring monitorKey;
+    std::wstring wallpaperId;
+    std::wstring videoPath;
+    std::wstring thumbPath;
+    bool disabled = false;
+};
+
 inline constexpr int kCurrentCacheFormatVersion = 2;
 
 struct AppConfig {
@@ -29,10 +49,13 @@ struct AppConfig {
     bool userPaused = false;
     bool fillModeCrop = true;
     bool pauseOnFullscreen = true;
+    FullscreenPauseScope fullscreenPauseScope = FullscreenPauseScope::PerMonitor;
     bool pauseOnBattery = false;
     bool pauseOnLock = true;
     bool syncLockScreen = true;
+    MultiMonitorMode multiMonitorMode = MultiMonitorMode::SyncAll;
 
+    std::vector<MonitorWallpaperBinding> monitorBindings;
     std::vector<WallpaperItem> library;
 };
 

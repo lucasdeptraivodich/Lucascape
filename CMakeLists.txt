@@ -45,6 +45,7 @@ add_executable(VeloDesk WIN32
     src/service/service_main.cpp
     src/engine/desktop_hook.h
     src/engine/desktop_hook.cpp
+    src/engine/blit_shaders.h
     src/engine/media_engine.h
     src/engine/media_engine.cpp
     src/engine/frame_extractor.h
