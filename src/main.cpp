@@ -1335,9 +1335,11 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*lp
         }
     };
     guiCbs.onDeleteWallpaper = [&app](const std::wstring& id) { DeleteWallpaperFromLibrary(app, id); };
-    guiCbs.onCycleMultiMonitorMode = [&app]() {
-        const int nextVal = (static_cast<int>(app.config.multiMonitorMode) + 1) % 4;
-        app.config.multiMonitorMode = static_cast<velodesk::MultiMonitorMode>(nextVal);
+    guiCbs.onSetMultiMonitorMode = [&app](velodesk::MultiMonitorMode mode) {
+        if (app.config.multiMonitorMode == mode) {
+            return;
+        }
+        app.config.multiMonitorMode = mode;
         velodesk::ConfigManager::Save(app.config);
         RebuildPlaybackTopology(app, false);
         app.gui.Refresh();

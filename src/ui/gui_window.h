@@ -51,8 +51,8 @@ struct GuiCallbacks {
     std::function<void(const std::vector<std::wstring>& paths)> onAddInputs;
     std::function<void(const std::wstring& wallpaperId)> onSelectWallpaper;
     std::function<void(const std::wstring& wallpaperId)> onDeleteWallpaper;
-    std::function<void()> onCycleMultiMonitorMode;
     std::function<void()> onCyclePerformanceProfile;
+    std::function<void(MultiMonitorMode mode)> onSetMultiMonitorMode;
     std::function<void(size_t monitorIndex)> onSelectTargetMonitor;
     std::function<void(size_t monitorIndex)> onToggleTargetMonitorEnabled;
     std::function<void()> onToggleInstantBootService;
@@ -96,8 +96,8 @@ private:
         None = 0,
         AddBtn,
         PerformanceProfileBtn,
-        MultiMonitorModeBtn,
-        MonitorChip,
+        ModeSegment,
+        MonitorTile,
         MonitorPowerToggleBtn,
         Card,
         CardDelete,
@@ -141,6 +141,14 @@ private:
     const ThumbEntry* GetOrLoadThumbnail(const std::wstring& id, const std::wstring& thumbPath);
 
     void ComputeLayout(const AppConfig& cfg, const RuntimeStatus& st);
+    void UpdateGradientBrushes();
+    void DrawDisplayBar(const RuntimeStatus& st);
+    void DrawDisplayTileIcon(
+        const D2D1_RECT_F& iconRect,
+        bool lit,
+        bool gradientFill,
+        bool primaryStar,
+        bool dimmed);
     void Render();
     void DrawToggleSwitch(
         const D2D1_RECT_F& rowRect,
@@ -174,17 +182,27 @@ private:
     Microsoft::WRL::ComPtr<IDWriteTextFormat> badgeFormat_;
 
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> brush_;
+    Microsoft::WRL::ComPtr<ID2D1LinearGradientBrush> bgGradBrush_;
+    Microsoft::WRL::ComPtr<ID2D1RadialGradientBrush> auroraCyanBrush_;
+    Microsoft::WRL::ComPtr<ID2D1RadialGradientBrush> auroraVioletBrush_;
+    Microsoft::WRL::ComPtr<ID2D1LinearGradientBrush> ctaGradBrush_;
+    Microsoft::WRL::ComPtr<ID2D1LinearGradientBrush> ctaHoverGradBrush_;
+    Microsoft::WRL::ComPtr<ID2D1LinearGradientBrush> accentGradBrush_;
     std::unordered_map<std::wstring, ThumbEntry> thumbCache_;
 
-    float dipWidth_ = 1020.0f;
-    float dipHeight_ = 660.0f;
+    float dipWidth_ = 1040.0f;
+    float dipHeight_ = 708.0f;
+    float brushCachedW_ = 0.0f;
+    float brushCachedH_ = 0.0f;
     float scrollY_ = 0.0f;
     float maxScrollY_ = 0.0f;
 
     D2D1_RECT_F addBtnRect_{};
     D2D1_RECT_F perfBtnRect_{};
-    D2D1_RECT_F modeBtnRect_{};
-    std::vector<D2D1_RECT_F> monitorChipRects_;
+    D2D1_RECT_F displayBarRect_{};
+    D2D1_RECT_F modeSegTrackRect_{};
+    D2D1_RECT_F modeSegRects_[4]{};
+    std::vector<D2D1_RECT_F> monitorTileRects_;
     D2D1_RECT_F monitorPowerRect_{};
     bool hasMonitorPowerBtn_ = false;
     D2D1_RECT_F galleryAreaRect_{};
