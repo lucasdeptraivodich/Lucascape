@@ -314,6 +314,47 @@ std::vector<MonitorDescriptor> DesktopHook::EnumerateMonitors() {
     return monitors;
 }
 
+bool DesktopHook::HasMonitorLayoutChangedFast(const std::vector<MonitorDescriptor>& current) noexcept {
+    struct FastMon {
+        RECT rc{};
+        bool primary = false;
+    };
+    std::vector<FastMon> live;
+    live.reserve(4);
+
+    ::EnumDisplayMonitors(
+        nullptr,
+        nullptr,
+        [](HMONITOR hMon, HDC, LPRECT, LPARAM lParam) -> BOOL {
+            auto* out = reinterpret_cast<std::vector<FastMon>*>(lParam);
+            MONITORINFO mi{};
+            mi.cbSize = sizeof(mi);
+            if (::GetMonitorInfoW(hMon, &mi) &&
+                mi.rcMonitor.right > mi.rcMonitor.left &&
+                mi.rcMonitor.bottom > mi.rcMonitor.top) {
+                out->push_back(FastMon{mi.rcMonitor, (mi.dwFlags & MONITORINFOF_PRIMARY) != 0});
+            }
+            return TRUE;
+        },
+        reinterpret_cast<LPARAM>(&live));
+
+    if (live.size() != current.size()) {
+        return true;
+    }
+
+    std::sort(live.begin(), live.end(), [](const FastMon& a, const FastMon& b) {
+        if (a.rc.left != b.rc.left) return a.rc.left < b.rc.left;
+        return a.rc.top < b.rc.top;
+    });
+
+    for (size_t i = 0; i < live.size(); ++i) {
+        if (!RectEquals(live[i].rc, current[i].monitorRect) || live[i].primary != current[i].isPrimary) {
+            return true;
+        }
+    }
+    return false;
+}
+
 RECT DesktopHook::ComputePrimaryMonitorRect() noexcept {
     const int w = ::GetSystemMetrics(SM_CXSCREEN);
     const int h = ::GetSystemMetrics(SM_CYSCREEN);
@@ -501,8 +542,58 @@ void DesktopHook::DestroyAllRenderWindows(std::vector<DesktopSurfaceInfo>& surfa
     surfaces.clear();
 }
 
-FullscreenEvaluation DesktopHook::EvaluateFullscreen(const std::vector<DesktopSurfaceInfo>& surfaces) noexcept {
+namespace {
+
+[[nodiscard]] bool IsNonDesktopTopAppWindow(
+    HWND hwnd,
+    const std::vector<DesktopSurfaceInfo>& surfaces,
+    DWORD selfPid) noexcept {
+
+    if (!hwnd || hwnd == ::GetDesktopWindow() || hwnd == ::GetShellWindow()) {
+        return false;
+    }
+    for (const auto& s : surfaces) {
+        if (hwnd == s.wallpaperHwnd) {
+            return false;
+        }
+    }
+    DWORD wPid = 0;
+    ::GetWindowThreadProcessId(hwnd, &wPid);
+    if (wPid == selfPid) {
+        return false;
+    }
+    if (!::IsWindowVisible(hwnd) || ::IsIconic(hwnd)) {
+        return false;
+    }
+
+    DWORD cloaked = 0;
+    if (SUCCEEDED(::DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked != 0) {
+        return false;
+    }
+
+    if (IsWindowClass(hwnd, L"Progman") ||
+        IsWindowClass(hwnd, L"WorkerW") ||
+        IsWindowClass(hwnd, L"Shell_TrayWnd") ||
+        IsWindowClass(hwnd, L"Shell_SecondaryTrayWnd") ||
+        IsWindowClass(hwnd, L"NotifyIconOverflowWindow") ||
+        IsWindowClass(hwnd, L"TaskListThumbnailWnd") ||
+        IsWindowClass(hwnd, L"Windows.UI.Core.CoreWindow") ||
+        IsWindowClass(hwnd, L"ForegroundStaging")) {
+        return false;
+    }
+    return true;
+}
+
+}  // namespace
+
+FullscreenEvaluation DesktopHook::EvaluateFullscreen(
+    const std::vector<DesktopSurfaceInfo>& surfaces,
+    bool includeMaximized) noexcept {
+
     FullscreenEvaluation eval;
+    if (surfaces.empty()) {
+        return eval;
+    }
 
     QUERY_USER_NOTIFICATION_STATE quns = QUNS_ACCEPTS_NOTIFICATIONS;
     if (SUCCEEDED(::SHQueryUserNotificationState(&quns))) {
@@ -516,54 +607,66 @@ FullscreenEvaluation DesktopHook::EvaluateFullscreen(const std::vector<DesktopSu
         }
     }
 
+    const DWORD selfPid = ::GetCurrentProcessId();
     HWND fg = ::GetForegroundWindow();
-    if (!fg || fg == ::GetDesktopWindow() || fg == ::GetShellWindow()) {
-        return eval;
-    }
-
-    for (const auto& s : surfaces) {
-        if (fg == s.wallpaperHwnd) {
-            return eval;
+    if (IsNonDesktopTopAppWindow(fg, surfaces, selfPid)) {
+        RECT fgRect{};
+        if (::GetWindowRect(fg, &fgRect)) {
+            for (const auto& s : surfaces) {
+                if (fgRect.left <= s.screenRect.left &&
+                    fgRect.top <= s.screenRect.top &&
+                    fgRect.right >= s.screenRect.right &&
+                    fgRect.bottom >= s.screenRect.bottom) {
+                    eval.occludedMonitorKeys.insert(s.monitorKey);
+                    eval.anyMonitorFullscreen = true;
+                }
+            }
         }
     }
 
-    DWORD fgPid = 0;
-    ::GetWindowThreadProcessId(fg, &fgPid);
-    if (fgPid == ::GetCurrentProcessId()) {
-        return eval;
-    }
+    if (includeMaximized && eval.occludedMonitorKeys.size() < surfaces.size()) {
+        int checkedWindows = 0;
+        for (HWND w = ::GetTopWindow(nullptr);
+             w != nullptr && checkedWindows < 64 && eval.occludedMonitorKeys.size() < surfaces.size();
+             w = ::GetWindow(w, GW_HWNDNEXT)) {
+            ++checkedWindows;
+            if (!IsNonDesktopTopAppWindow(w, surfaces, selfPid) || !::IsZoomed(w)) {
+                continue;
+            }
+            const LONG_PTR exStyle = ::GetWindowLongPtrW(w, GWL_EXSTYLE);
+            if ((exStyle & (WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE)) != 0) {
+                continue;
+            }
+            if ((exStyle & WS_EX_LAYERED) != 0) {
+                BYTE alpha = 255;
+                DWORD flags = 0;
+                if (::GetLayeredWindowAttributes(w, nullptr, &alpha, &flags) &&
+                    (flags & LWA_ALPHA) != 0 && alpha < 16) {
+                    continue;
+                }
+            }
 
-    if (!::IsWindowVisible(fg) || ::IsIconic(fg)) {
-        return eval;
-    }
-
-    DWORD cloaked = 0;
-    if (SUCCEEDED(::DwmGetWindowAttribute(fg, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked != 0) {
-        return eval;
-    }
-
-    if (IsWindowClass(fg, L"Progman") ||
-        IsWindowClass(fg, L"WorkerW") ||
-        IsWindowClass(fg, L"Shell_TrayWnd") ||
-        IsWindowClass(fg, L"Shell_SecondaryTrayWnd") ||
-        IsWindowClass(fg, L"NotifyIconOverflowWindow") ||
-        IsWindowClass(fg, L"TaskListThumbnailWnd")) {
-        return eval;
-    }
-
-    RECT fgRect{};
-    if (!::GetWindowRect(fg, &fgRect)) {
-        return eval;
-    }
-
-    // Determine exact monitor(s) occluded by the fullscreen window (handles single-monitor AND multi-monitor fullscreen).
-    for (const auto& s : surfaces) {
-        if (fgRect.left <= s.screenRect.left &&
-            fgRect.top <= s.screenRect.top &&
-            fgRect.right >= s.screenRect.right &&
-            fgRect.bottom >= s.screenRect.bottom) {
-            eval.occludedMonitorKeys.insert(s.monitorKey);
-            eval.anyMonitorFullscreen = true;
+            RECT wRect{};
+            if (!::GetWindowRect(w, &wRect)) {
+                continue;
+            }
+            HMONITOR hMon = ::MonitorFromWindow(w, MONITOR_DEFAULTTONEAREST);
+            MONITORINFO mi{};
+            mi.cbSize = sizeof(mi);
+            if (!hMon || !::GetMonitorInfoW(hMon, &mi)) {
+                continue;
+            }
+            if (wRect.left <= mi.rcWork.left + 8 &&
+                wRect.top <= mi.rcWork.top + 8 &&
+                wRect.right >= mi.rcWork.right - 8 &&
+                wRect.bottom >= mi.rcWork.bottom - 8) {
+                for (const auto& s : surfaces) {
+                    if (RectEquals(s.screenRect, mi.rcMonitor)) {
+                        eval.occludedMonitorKeys.insert(s.monitorKey);
+                        eval.anyMonitorFullscreen = true;
+                    }
+                }
+            }
         }
     }
 

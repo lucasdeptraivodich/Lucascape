@@ -450,27 +450,28 @@ void GuiWindow::ComputeLayout(const AppConfig& cfg, const RuntimeStatus& st) {
     const float headerH = 60.0f;
     const float dockH = 110.0f;
 
-    addBtnRect_ = D2D1::RectF(dipWidth_ - pad - 158.0f, 13.0f, dipWidth_ - pad, 49.0f);
-    modeBtnRect_ = D2D1::RectF(286.0f, 17.0f, 450.0f, 45.0f);
+    addBtnRect_ = D2D1::RectF(dipWidth_ - pad - 156.0f, 13.0f, dipWidth_ - pad, 49.0f);
+    perfBtnRect_ = D2D1::RectF(270.0f, 17.0f, 424.0f, 45.0f);
+    modeBtnRect_ = D2D1::RectF(430.0f, 17.0f, 574.0f, 45.0f);
 
     monitorChipRects_.clear();
     monitorPowerRect_ = {};
     hasMonitorPowerBtn_ = false;
     if (st.multiMonitorMode == MultiMonitorMode::PerMonitor && st.monitors.size() >= 2) {
-        const float maxChipsRight = addBtnRect_.left - 98.0f;
-        const float gapX = 6.0f;
-        float x = modeBtnRect_.right + 8.0f;
+        const float maxChipsRight = addBtnRect_.left - 90.0f;
+        const float gapX = 5.0f;
+        float x = modeBtnRect_.right + 6.0f;
         const size_t maxShown = std::min<size_t>(st.monitors.size(), 4);
         const float avail = std::max(0.0f, maxChipsRight - x);
-        const float chipW = std::min(78.0f, (avail - gapX * static_cast<float>(maxShown - 1)) / static_cast<float>(maxShown));
-        if (chipW >= 46.0f) {
+        const float chipW = std::min(72.0f, (avail - gapX * static_cast<float>(maxShown - 1)) / static_cast<float>(maxShown));
+        if (chipW >= 44.0f) {
             for (size_t i = 0; i < maxShown; ++i) {
                 monitorChipRects_.push_back(D2D1::RectF(x, 17.0f, x + chipW, 45.0f));
                 x += chipW + gapX;
             }
-            const float pwrLeft = x + 2.0f;
-            if (pwrLeft + 80.0f <= addBtnRect_.left - 10.0f) {
-                monitorPowerRect_ = D2D1::RectF(pwrLeft, 17.0f, pwrLeft + 84.0f, 45.0f);
+            const float pwrLeft = x + 1.0f;
+            if (pwrLeft + 70.0f <= addBtnRect_.left - 10.0f) {
+                monitorPowerRect_ = D2D1::RectF(pwrLeft, 17.0f, std::min(addBtnRect_.left - 10.0f, pwrLeft + 76.0f), 45.0f);
                 hasMonitorPowerBtn_ = true;
             }
         }
@@ -573,12 +574,18 @@ void GuiWindow::ComputeLayout(const AppConfig& cfg, const RuntimeStatus& st) {
     if (hasFullscreenScopeRect_) {
         const float pillX = toggleFullscreenRect_.right - 12.0f - 38.0f;
         fullscreenScopeRect_ = D2D1::RectF(
-            pillX - 114.0f,
+            pillX - 104.0f,
             toggleFullscreenRect_.top + 7.0f,
-            pillX - 10.0f,
+            pillX - 8.0f,
+            toggleFullscreenRect_.bottom - 7.0f);
+        fullscreenMaximizedRect_ = D2D1::RectF(
+            fullscreenScopeRect_.left - 78.0f,
+            toggleFullscreenRect_.top + 7.0f,
+            fullscreenScopeRect_.left - 6.0f,
             toggleFullscreenRect_.bottom - 7.0f);
     } else {
         fullscreenScopeRect_ = {};
+        fullscreenMaximizedRect_ = {};
     }
 }
 
@@ -637,7 +644,7 @@ void GuiWindow::Render() {
     brush_->SetColor(HexColor(0xF8FAFC));
     renderTarget_->DrawTextW(
         kTitle.data(), static_cast<UINT32>(kTitle.size()),
-        titleFormat_.Get(), D2D1::RectF(pad, 13.0f, 136.0f, 49.0f), brush_.Get());
+        titleFormat_.Get(), D2D1::RectF(pad, 13.0f, 126.0f, 49.0f), brush_.Get());
 
     const wchar_t* badgeText = L"CH\u1edc PH\u00c1T";
     uint32_t badgeHex = 0x64748B;
@@ -670,19 +677,19 @@ void GuiWindow::Render() {
         badgeHex = 0x38BDF8;
     }
 
-    const D2D1_RECT_F statusPill = D2D1::RectF(136.0f, 20.0f, 276.0f, 42.0f);
+    const D2D1_RECT_F statusPill = D2D1::RectF(128.0f, 20.0f, 264.0f, 42.0f);
     brush_->SetColor(HexColor(badgeHex, 0.16f));
     renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(statusPill, 11.0f, 11.0f), brush_.Get());
     brush_->SetColor(HexColor(badgeHex, 0.70f));
     renderTarget_->DrawRoundedRectangle(D2D1::RoundedRect(statusPill, 11.0f, 11.0f), brush_.Get(), 1.0f);
     brush_->SetColor(HexColor(badgeHex));
-    renderTarget_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(statusPill.left + 13.0f, 31.0f), 3.5f, 3.5f), brush_.Get());
-    const D2D1_RECT_F pillTextRect = D2D1::RectF(statusPill.left + 15.0f, statusPill.top, statusPill.right - 6.0f, statusPill.bottom);
+    renderTarget_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(statusPill.left + 12.0f, 31.0f), 3.5f, 3.5f), brush_.Get());
+    const D2D1_RECT_F pillTextRect = D2D1::RectF(statusPill.left + 14.0f, statusPill.top, statusPill.right - 5.0f, statusPill.bottom);
     brush_->SetColor(HexColor(badgeHex == kColorCyan ? kColorCyanText : badgeHex));
     renderTarget_->DrawTextW(badgeText, static_cast<UINT32>(::wcslen(badgeText)), badgeFormat_.Get(), pillTextRect, brush_.Get());
 
     if (!noticeText_.empty()) {
-        const D2D1_RECT_F noticeRect = D2D1::RectF(statusPill.right + 10.0f, 17.0f, addBtnRect_.left - 12.0f, 45.0f);
+        const D2D1_RECT_F noticeRect = D2D1::RectF(statusPill.right + 8.0f, 17.0f, addBtnRect_.left - 12.0f, 45.0f);
         if (noticeRect.right > noticeRect.left + 80.0f) {
             brush_->SetColor(HexColor(kColorCyan, 0.14f));
             renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(noticeRect, 9.0f, 9.0f), brush_.Get());
@@ -697,16 +704,39 @@ void GuiWindow::Render() {
                 brush_.Get());
         }
     } else {
-        const wchar_t* modeText = L"Ch\u1ebf \u0111\u1ed9: \u0110\u1ed3ng b\u1ed9";
+        auto tierName = [](PerformanceProfile p) -> const wchar_t* {
+            switch (p) {
+                case PerformanceProfile::Eco: return L"Si\u00eau nh\u1eb9";
+                case PerformanceProfile::Balanced: return L"C\u00e2n b\u1eb1ng";
+                case PerformanceProfile::Quality: return L"T\u1ed1i \u0111a";
+                case PerformanceProfile::Auto:
+                default: return L"T\u1ef1 \u0111\u1ed9ng";
+            }
+        };
+        std::wstring perfText;
+        if (st.performanceProfile == PerformanceProfile::Auto) {
+            perfText = std::wstring(L"T\u1ef1 \u0111\u1ed9ng \u00b7 ") + tierName(st.effectivePerformanceProfile);
+        } else {
+            perfText = std::wstring(L"Hi\u1ec7u n\u0103ng: ") + tierName(st.performanceProfile);
+        }
+        const bool perfHovered = (hoverTarget_ == HitTarget::PerformanceProfileBtn);
+        brush_->SetColor(HexColor(perfHovered ? 0x1D2636 : 0x141B26));
+        renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(perfBtnRect_, 9.0f, 9.0f), brush_.Get());
+        brush_->SetColor(HexColor(perfHovered ? kColorCyanHover : kColorCyan, 0.55f));
+        renderTarget_->DrawRoundedRectangle(D2D1::RoundedRect(perfBtnRect_, 9.0f, 9.0f), brush_.Get(), 1.0f);
+        brush_->SetColor(HexColor(0xE2E8F0));
+        renderTarget_->DrawTextW(perfText.c_str(), static_cast<UINT32>(perfText.size()), badgeFormat_.Get(), perfBtnRect_, brush_.Get());
+
+        const wchar_t* modeText = L"M\u00e0n: \u0110\u1ed3ng b\u1ed9";
         switch (st.multiMonitorMode) {
             case MultiMonitorMode::Span:
-                modeText = L"Ch\u1ebf \u0111\u1ed9: N\u1ed1i d\u00e0i";
+                modeText = L"M\u00e0n: N\u1ed1i d\u00e0i";
                 break;
             case MultiMonitorMode::PerMonitor:
-                modeText = L"Ch\u1ebf \u0111\u1ed9: T\u1eebng m\u00e0n";
+                modeText = L"M\u00e0n: T\u1eebng m\u00e0n";
                 break;
             case MultiMonitorMode::PrimaryOnly:
-                modeText = L"Ch\u1ebf \u0111\u1ed9: Ch\u1ec9 ch\u00ednh";
+                modeText = L"M\u00e0n: Ch\u1ec9 ch\u00ednh";
                 break;
             case MultiMonitorMode::SyncAll:
             default:
@@ -718,7 +748,7 @@ void GuiWindow::Render() {
         brush_->SetColor(HexColor(modeHovered ? kColorCyanHover : kColorCyan, 0.55f));
         renderTarget_->DrawRoundedRectangle(D2D1::RoundedRect(modeBtnRect_, 9.0f, 9.0f), brush_.Get(), 1.0f);
         brush_->SetColor(HexColor(0xE2E8F0));
-        renderTarget_->DrawTextW(modeText, static_cast<UINT32>(::wcslen(modeText)), smallFormat_.Get(), modeBtnRect_, brush_.Get());
+        renderTarget_->DrawTextW(modeText, static_cast<UINT32>(::wcslen(modeText)), badgeFormat_.Get(), modeBtnRect_, brush_.Get());
 
         for (size_t i = 0; i < monitorChipRects_.size() && i < st.monitors.size(); ++i) {
             const auto& chipRect = monitorChipRects_[i];
@@ -960,12 +990,28 @@ void GuiWindow::Render() {
         hoverTarget_ == HitTarget::ToggleInstantBoot);
     DrawToggleSwitch(
         toggleFullscreenRect_,
-        L"T\u1ea1m d\u1eebng khi Fullscreen",
+        L"D\u1eebng khi Fullscreen",
         st.pauseOnFullscreen,
-        hoverTarget_ == HitTarget::ToggleFullscreenPause || hoverTarget_ == HitTarget::ToggleFullscreenScope,
-        hasFullscreenScopeRect_ ? 114.0f : 0.0f);
+        hoverTarget_ == HitTarget::ToggleFullscreenPause ||
+            hoverTarget_ == HitTarget::ToggleFullscreenScope ||
+            hoverTarget_ == HitTarget::TogglePauseMaximized,
+        hasFullscreenScopeRect_ ? 184.0f : 0.0f);
 
     if (hasFullscreenScopeRect_) {
+        const bool maxHovered = (hoverTarget_ == HitTarget::TogglePauseMaximized);
+        brush_->SetColor(HexColor(st.pauseOnMaximized ? (maxHovered ? 0x16313B : 0x10222A) : (maxHovered ? 0x1D2636 : 0x141B26)));
+        renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(fullscreenMaximizedRect_, 7.0f, 7.0f), brush_.Get());
+        brush_->SetColor(HexColor(st.pauseOnMaximized ? (maxHovered ? kColorCyanHover : kColorCyan) : kColorBorderHover, st.pauseOnMaximized ? 0.55f : 1.0f));
+        renderTarget_->DrawRoundedRectangle(D2D1::RoundedRect(fullscreenMaximizedRect_, 7.0f, 7.0f), brush_.Get(), 1.0f);
+        brush_->SetColor(HexColor(st.pauseOnMaximized ? kColorCyanText : 0x94A3B8));
+        const wchar_t* maxLabel = st.pauseOnMaximized ? L"+ Ph\u00f3ng to" : L"Ch\u1ec9 Full";
+        renderTarget_->DrawTextW(
+            maxLabel,
+            static_cast<UINT32>(::wcslen(maxLabel)),
+            badgeFormat_.Get(),
+            fullscreenMaximizedRect_,
+            brush_.Get());
+
         const bool scopeHovered = (hoverTarget_ == HitTarget::ToggleFullscreenScope);
         const bool perMonScope = (st.fullscreenPauseScope == FullscreenPauseScope::PerMonitor);
         brush_->SetColor(HexColor(scopeHovered ? 0x16313B : 0x10222A));
@@ -1004,6 +1050,7 @@ GuiWindow::HitTarget GuiWindow::HitTest(float dipX, float dipY, int* outItemIdx)
 
     if (PointInRect(dipX, dipY, addBtnRect_)) return HitTarget::AddBtn;
     if (noticeText_.empty()) {
+        if (PointInRect(dipX, dipY, perfBtnRect_)) return HitTarget::PerformanceProfileBtn;
         if (PointInRect(dipX, dipY, modeBtnRect_)) return HitTarget::MultiMonitorModeBtn;
         for (size_t i = 0; i < monitorChipRects_.size(); ++i) {
             if (PointInRect(dipX, dipY, monitorChipRects_[i])) {
@@ -1017,6 +1064,9 @@ GuiWindow::HitTarget GuiWindow::HitTest(float dipX, float dipY, int* outItemIdx)
     }
 
     if (PointInRect(dipX, dipY, toggleBootRect_)) return HitTarget::ToggleInstantBoot;
+    if (hasFullscreenScopeRect_ && PointInRect(dipX, dipY, fullscreenMaximizedRect_)) {
+        return HitTarget::TogglePauseMaximized;
+    }
     if (hasFullscreenScopeRect_ && PointInRect(dipX, dipY, fullscreenScopeRect_)) {
         return HitTarget::ToggleFullscreenScope;
     }
@@ -1210,6 +1260,10 @@ LRESULT GuiWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                 case HitTarget::DropSlot:
                     OpenMediaPickerDialog();
                     return 0;
+                case HitTarget::PerformanceProfileBtn:
+                    if (callbacks_.onCyclePerformanceProfile) callbacks_.onCyclePerformanceProfile();
+                    Refresh();
+                    return 0;
                 case HitTarget::MultiMonitorModeBtn:
                     if (callbacks_.onCycleMultiMonitorMode) callbacks_.onCycleMultiMonitorMode();
                     Refresh();
@@ -1249,6 +1303,10 @@ LRESULT GuiWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                     return 0;
                 case HitTarget::ToggleFullscreenScope:
                     if (callbacks_.onToggleFullscreenScope) callbacks_.onToggleFullscreenScope();
+                    Refresh();
+                    return 0;
+                case HitTarget::TogglePauseMaximized:
+                    if (callbacks_.onTogglePauseMaximized) callbacks_.onTogglePauseMaximized();
                     Refresh();
                     return 0;
                 case HitTarget::ToggleBatteryPause:

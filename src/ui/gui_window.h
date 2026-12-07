@@ -36,10 +36,13 @@ struct RuntimeStatus {
     bool fillModeCrop = true;
     bool pauseOnFullscreen = true;
     FullscreenPauseScope fullscreenPauseScope = FullscreenPauseScope::PerMonitor;
+    bool pauseOnMaximized = true;
     bool pauseOnBattery = false;
     bool syncLockScreen = true;
     bool serviceInstalled = false;
     MultiMonitorMode multiMonitorMode = MultiMonitorMode::SyncAll;
+    PerformanceProfile performanceProfile = PerformanceProfile::Auto;
+    PerformanceProfile effectivePerformanceProfile = PerformanceProfile::Balanced;
     size_t selectedMonitorIndex = 0;
     std::vector<MonitorUiInfo> monitors;
 };
@@ -49,11 +52,13 @@ struct GuiCallbacks {
     std::function<void(const std::wstring& wallpaperId)> onSelectWallpaper;
     std::function<void(const std::wstring& wallpaperId)> onDeleteWallpaper;
     std::function<void()> onCycleMultiMonitorMode;
+    std::function<void()> onCyclePerformanceProfile;
     std::function<void(size_t monitorIndex)> onSelectTargetMonitor;
     std::function<void(size_t monitorIndex)> onToggleTargetMonitorEnabled;
     std::function<void()> onToggleInstantBootService;
     std::function<void()> onTogglePauseFullscreen;
     std::function<void()> onToggleFullscreenScope;
+    std::function<void()> onTogglePauseMaximized;
     std::function<void()> onTogglePauseBattery;
     std::function<void()> onToggleSyncLockScreen;
     std::function<void()> onGuiHidden;
@@ -90,6 +95,7 @@ private:
     enum class HitTarget {
         None = 0,
         AddBtn,
+        PerformanceProfileBtn,
         MultiMonitorModeBtn,
         MonitorChip,
         MonitorPowerToggleBtn,
@@ -99,6 +105,7 @@ private:
         ToggleInstantBoot,
         ToggleFullscreenPause,
         ToggleFullscreenScope,
+        TogglePauseMaximized,
         ToggleBatteryPause,
         ToggleSyncLockScreen
     };
@@ -175,6 +182,7 @@ private:
     float maxScrollY_ = 0.0f;
 
     D2D1_RECT_F addBtnRect_{};
+    D2D1_RECT_F perfBtnRect_{};
     D2D1_RECT_F modeBtnRect_{};
     std::vector<D2D1_RECT_F> monitorChipRects_;
     D2D1_RECT_F monitorPowerRect_{};
@@ -186,6 +194,7 @@ private:
     D2D1_RECT_F toggleBootRect_{};
     D2D1_RECT_F toggleFullscreenRect_{};
     D2D1_RECT_F fullscreenScopeRect_{};
+    D2D1_RECT_F fullscreenMaximizedRect_{};
     bool hasFullscreenScopeRect_ = false;
     D2D1_RECT_F toggleBatteryRect_{};
     D2D1_RECT_F toggleLockSyncRect_{};

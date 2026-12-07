@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <cwctype>
 
 namespace velodesk {
 namespace {
@@ -22,6 +23,86 @@ struct alignas(16) BlitParamsCB {
 
 [[nodiscard]] bool IsDeviceRemovedHr(HRESULT hr) noexcept {
     return hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET;
+}
+
+[[nodiscard]] bool ContainsSubstringICase(std::wstring_view haystack, std::wstring_view needle) noexcept {
+    if (needle.empty() || haystack.size() < needle.size()) {
+        return false;
+    }
+    for (size_t i = 0; i + needle.size() <= haystack.size(); ++i) {
+        bool match = true;
+        for (size_t j = 0; j < needle.size(); ++j) {
+            if (std::towlower(haystack[i + j]) != std::towlower(needle[j])) {
+                match = false;
+                break;
+            }
+        }
+        if (match) return true;
+    }
+    return false;
+}
+
+[[nodiscard]] uint32_t TargetFpsForProfile(PerformanceProfile profile) noexcept {
+    switch (profile) {
+        case PerformanceProfile::Eco:
+            return 24;
+        case PerformanceProfile::Balanced:
+            return 30;
+        case PerformanceProfile::Quality:
+        case PerformanceProfile::Auto:
+        default:
+            return 0;  // Unlocked VBlank cadence
+    }
+}
+
+[[nodiscard]] PerformanceProfile DetectHardwareRecommendedProfile() noexcept {
+    SYSTEM_INFO sysInfo{};
+    ::GetSystemInfo(&sysInfo);
+    const DWORD logicalCores = sysInfo.dwNumberOfProcessors;
+
+    MEMORYSTATUSEX mem{};
+    mem.dwLength = sizeof(mem);
+    ULONGLONG totalRamMb = 0;
+    if (::GlobalMemoryStatusEx(&mem)) {
+        totalRamMb = mem.ullTotalPhys / (1024ULL * 1024ULL);
+    }
+
+    SIZE_T dedicatedVramMb = 0;
+    std::wstring adapterDesc;
+    ComPtr<IDXGIFactory1> factory;
+    if (SUCCEEDED(::CreateDXGIFactory1(IID_PPV_ARGS(&factory))) && factory) {
+        ComPtr<IDXGIAdapter1> adapter;
+        for (UINT i = 0; factory->EnumAdapters1(i, &adapter) != DXGI_ERROR_NOT_FOUND; ++i) {
+            DXGI_ADAPTER_DESC1 desc{};
+            if (SUCCEEDED(adapter->GetDesc1(&desc)) && (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) == 0) {
+                dedicatedVramMb = desc.DedicatedVideoMemory / (1024ULL * 1024ULL);
+                adapterDesc = desc.Description;
+                break;
+            }
+            adapter.Reset();
+        }
+    }
+
+    // 2 GB+ dedicated VRAM -> full native quality
+    if (dedicatedVramMb >= 2048) {
+        return PerformanceProfile::Quality;
+    }
+
+    const bool midOnboardGpu =
+        ContainsSubstringICase(adapterDesc, L"Iris") ||
+        ContainsSubstringICase(adapterDesc, L"Arc") ||
+        ContainsSubstringICase(adapterDesc, L"Vega") ||
+        ContainsSubstringICase(adapterDesc, L"Radeon(TM) Graphics") ||
+        ContainsSubstringICase(adapterDesc, L"Radeon 7") ||
+        ContainsSubstringICase(adapterDesc, L"Radeon 8") ||
+        ContainsSubstringICase(adapterDesc, L"Radeon 6");
+
+    // <= 8 GB RAM, <= 4 logical CPUs, or older UHD/HD onboard GPUs -> Eco mode
+    if (totalRamMb <= 8500 || logicalCores <= 4 || (!midOnboardGpu && dedicatedVramMb < 512)) {
+        return PerformanceProfile::Eco;
+    }
+
+    return PerformanceProfile::Balanced;
 }
 
 }  // namespace
@@ -69,14 +150,26 @@ private:
     std::atomic<MediaEnginePlayer*> owner_{nullptr};
 };
 
+PerformanceProfile MediaEnginePlayer::ResolveEffectiveProfile(PerformanceProfile requested) noexcept {
+    if (requested != PerformanceProfile::Auto) {
+        return requested;
+    }
+    static const PerformanceProfile kDetected = DetectHardwareRecommendedProfile();
+    return kDetected;
+}
+
 MediaEnginePlayer::MediaEnginePlayer() = default;
 
 MediaEnginePlayer::~MediaEnginePlayer() {
     Shutdown();
 }
 
-bool MediaEnginePlayer::Initialize(std::wstring* outError) {
+bool MediaEnginePlayer::Initialize(PerformanceProfile effectiveProfile, std::wstring* outError) {
     Shutdown();
+
+    const PerformanceProfile resolved = ResolveEffectiveProfile(effectiveProfile);
+    effectiveProfile_.store(resolved, std::memory_order_release);
+    targetFps_.store(TargetFpsForProfile(resolved), std::memory_order_release);
 
     wakeEvent_ = ::CreateEventW(nullptr, FALSE, FALSE, nullptr);
     if (!wakeEvent_) {
@@ -155,6 +248,7 @@ void MediaEnginePlayer::Shutdown() {
         d3dDevice_.Reset();
         currentVideoPath_.clear();
         hasRenderedFrame_ = false;
+        usedDirectPathLast_ = false;
     }
 
     if (wakeEvent_) {
@@ -164,10 +258,31 @@ void MediaEnginePlayer::Shutdown() {
 
     videoWidth_ = 0;
     videoHeight_ = 0;
+    sharedTexWidth_ = 0;
+    sharedTexHeight_ = 0;
     mediaReady_.store(false, std::memory_order_release);
     mediaError_.store(false, std::memory_order_release);
     prewarmFramePending_.store(false, std::memory_order_release);
     deviceLost_.store(false, std::memory_order_release);
+}
+
+void MediaEnginePlayer::SetPerformanceProfile(PerformanceProfile effectiveProfile) {
+    const PerformanceProfile resolved = ResolveEffectiveProfile(effectiveProfile);
+    const PerformanceProfile prev = effectiveProfile_.exchange(resolved, std::memory_order_acq_rel);
+    targetFps_.store(TargetFpsForProfile(resolved), std::memory_order_release);
+
+    if (prev != resolved) {
+        std::lock_guard lock(engineMutex_);
+        sharedFrameSrv_.Reset();
+        sharedFrameTex_.Reset();
+        sharedTexWidth_ = 0;
+        sharedTexHeight_ = 0;
+        if (mediaReady_.load(std::memory_order_acquire) && !paused_.load(std::memory_order_acquire)) {
+            if (wakeEvent_) {
+                ::SetEvent(wakeEvent_);
+            }
+        }
+    }
 }
 
 bool MediaEnginePlayer::CreateD3DDeviceAndPipeline(std::wstring* outError) {
@@ -234,6 +349,12 @@ bool MediaEnginePlayer::CreateD3DDeviceAndPipeline(std::wstring* outError) {
     if (FAILED(hr)) {
         if (outError) *outError = L"ID3D11Device -> IDXGIDevice failed: " + FormatHResult(hr);
         return false;
+    }
+
+    ComPtr<IDXGIDevice1> dxgiDevice1;
+    if (SUCCEEDED(dxgiDevice.As(&dxgiDevice1)) && dxgiDevice1) {
+        // Prevent DXGI from queuing 3 stale frames on onboard GPUs.
+        dxgiDevice1->SetMaximumFrameLatency(1);
     }
 
     ComPtr<IDXGIAdapter> adapter;
@@ -346,20 +467,79 @@ bool MediaEnginePlayer::CreateTargetSwapChainLocked(OutputTarget& target) {
     return true;
 }
 
-bool MediaEnginePlayer::EnsureSharedFrameTextureLocked() {
-    if (sharedFrameTex_ && sharedFrameSrv_) {
-        return true;
+void MediaEnginePlayer::ComputeDesiredSharedTextureSizeLocked(UINT& outW, UINT& outH) const noexcept {
+    outW = videoWidth_;
+    outH = videoHeight_;
+    if (videoWidth_ == 0 || videoHeight_ == 0) {
+        return;
     }
+
+    const PerformanceProfile profile = effectiveProfile_.load(std::memory_order_acquire);
+    if (profile == PerformanceProfile::Quality) {
+        return;
+    }
+
+    UINT boundW = 1920;
+    UINT boundH = 1080;
+    if (!outputs_.empty()) {
+        if (spanMode_) {
+            boundW = static_cast<UINT>(std::max<LONG>(1, virtualBounds_.right - virtualBounds_.left));
+            boundH = static_cast<UINT>(std::max<LONG>(1, virtualBounds_.bottom - virtualBounds_.top));
+        } else {
+            boundW = 0;
+            boundH = 0;
+            for (const auto& t : outputs_) {
+                boundW = std::max(boundW, t.width);
+                boundH = std::max(boundH, t.height);
+            }
+            if (boundW == 0) boundW = 1920;
+            if (boundH == 0) boundH = 1080;
+        }
+    }
+
+    if (profile == PerformanceProfile::Eco) {
+        if (spanMode_) {
+            boundW = std::min(boundW, 1920u);
+            boundH = std::min(boundH, 720u);
+        } else {
+            boundW = std::min(boundW, 1280u);
+            boundH = std::min(boundH, 720u);
+        }
+    }
+
+    const double sx = static_cast<double>(boundW) / static_cast<double>(videoWidth_);
+    const double sy = static_cast<double>(boundH) / static_cast<double>(videoHeight_);
+    const double scale = std::min(1.0, fillModeCrop_.load(std::memory_order_acquire) ? std::max(sx, sy) : std::min(sx, sy));
+    if (scale >= 0.999) {
+        return;
+    }
+
+    const UINT scaledW = std::max(2u, (static_cast<UINT>(std::round(static_cast<double>(videoWidth_) * scale))) & ~1u);
+    const UINT scaledH = std::max(2u, (static_cast<UINT>(std::round(static_cast<double>(videoHeight_) * scale))) & ~1u);
+    outW = std::min(videoWidth_, scaledW);
+    outH = std::min(videoHeight_, scaledH);
+}
+
+bool MediaEnginePlayer::EnsureSharedFrameTextureLocked() {
     if (!d3dDevice_ || videoWidth_ == 0 || videoHeight_ == 0) {
         return false;
     }
 
+    UINT desiredW = videoWidth_;
+    UINT desiredH = videoHeight_;
+    ComputeDesiredSharedTextureSizeLocked(desiredW, desiredH);
+
+    if (sharedFrameTex_ && sharedFrameSrv_ && sharedTexWidth_ == desiredW && sharedTexHeight_ == desiredH) {
+        return true;
+    }
+
     sharedFrameSrv_.Reset();
     sharedFrameTex_.Reset();
+    hasRenderedFrame_ = false;
 
     D3D11_TEXTURE2D_DESC texDesc{};
-    texDesc.Width = videoWidth_;
-    texDesc.Height = videoHeight_;
+    texDesc.Width = desiredW;
+    texDesc.Height = desiredH;
     texDesc.MipLevels = 1;
     texDesc.ArraySize = 1;
     texDesc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
@@ -381,6 +561,9 @@ bool MediaEnginePlayer::EnsureSharedFrameTextureLocked() {
         sharedFrameTex_.Reset();
         return false;
     }
+
+    sharedTexWidth_ = desiredW;
+    sharedTexHeight_ = desiredH;
     return true;
 }
 
@@ -437,7 +620,10 @@ bool MediaEnginePlayer::RecoverLostDevice() {
     }
     sharedFrameSrv_.Reset();
     sharedFrameTex_.Reset();
+    sharedTexWidth_ = 0;
+    sharedTexHeight_ = 0;
     hasRenderedFrame_ = false;
+    usedDirectPathLast_ = false;
     rasterizerState_.Reset();
     linearSampler_.Reset();
     blitCB_.Reset();
@@ -552,10 +738,15 @@ bool MediaEnginePlayer::SyncOutputs(
             setOrGeometryChanged = true;
         }
         outputs_ = std::move(nextOutputs);
-        needRedraw = (setOrGeometryChanged || spanChanged) && hasRenderedFrame_;
+        needRedraw = (setOrGeometryChanged || spanChanged);
 
         if (needRedraw && !deviceLost_.load(std::memory_order_acquire)) {
-            BlitToAllTargetsLocked();
+            if (hasRenderedFrame_ && sharedFrameSrv_) {
+                BlitToAllTargetsLocked();
+            } else if (usedDirectPathLast_ && mediaReady_.load(std::memory_order_acquire) &&
+                       outputs_.size() == 1 && !spanMode_ && !outputs_[0].occluded) {
+                static_cast<void>(TryDirectSingleTargetTransferLocked(outputs_[0]));
+            }
         }
     }
 
@@ -572,13 +763,18 @@ void MediaEnginePlayer::UpdateOutputOcclusion(const std::vector<std::wstring>& o
         for (auto& target : outputs_) {
             const bool isOccluded =
                 std::find(occludedKeys.begin(), occludedKeys.end(), target.monitorKey) != occludedKeys.end();
-            if (target.occluded && !isOccluded && !allPaused && hasRenderedFrame_) {
+            if (target.occluded && !isOccluded && !allPaused) {
                 wokeUnoccluded = true;
             }
             target.occluded = isOccluded;
         }
         if (wokeUnoccluded && !deviceLost_.load(std::memory_order_acquire)) {
-            BlitToAllTargetsLocked();
+            if (hasRenderedFrame_ && sharedFrameSrv_) {
+                BlitToAllTargetsLocked();
+            } else if (usedDirectPathLast_ && mediaReady_.load(std::memory_order_acquire) &&
+                       outputs_.size() == 1 && !spanMode_ && !outputs_[0].occluded) {
+                static_cast<void>(TryDirectSingleTargetTransferLocked(outputs_[0]));
+            }
         }
     }
     SetPaused(allPaused);
@@ -614,7 +810,10 @@ bool MediaEnginePlayer::LoadSource(
         prewarmFramePending_.store(!startPlaying, std::memory_order_release);
         videoWidth_ = 0;
         videoHeight_ = 0;
+        sharedTexWidth_ = 0;
+        sharedTexHeight_ = 0;
         hasRenderedFrame_ = false;
+        usedDirectPathLast_ = false;
         sharedFrameSrv_.Reset();
         sharedFrameTex_.Reset();
 
@@ -660,7 +859,10 @@ void MediaEnginePlayer::ClearSource() {
         currentVideoPath_.clear();
         videoWidth_ = 0;
         videoHeight_ = 0;
+        sharedTexWidth_ = 0;
+        sharedTexHeight_ = 0;
         hasRenderedFrame_ = false;
+        usedDirectPathLast_ = false;
         sharedFrameSrv_.Reset();
         sharedFrameTex_.Reset();
         if (mediaEngine_) {
@@ -713,8 +915,13 @@ void MediaEnginePlayer::SetFillModeCrop(bool crop) {
     fillModeCrop_.store(crop, std::memory_order_release);
     {
         std::lock_guard lock(engineMutex_);
-        if (hasRenderedFrame_ && !deviceLost_.load(std::memory_order_acquire)) {
-            BlitToAllTargetsLocked();
+        if (!deviceLost_.load(std::memory_order_acquire)) {
+            if (hasRenderedFrame_ && sharedFrameSrv_) {
+                BlitToAllTargetsLocked();
+            } else if (usedDirectPathLast_ && mediaReady_.load(std::memory_order_acquire) &&
+                       outputs_.size() == 1 && !spanMode_ && !outputs_[0].occluded) {
+                static_cast<void>(TryDirectSingleTargetTransferLocked(outputs_[0]));
+            }
         }
     }
     if (wakeEvent_) {
@@ -779,6 +986,61 @@ MFVideoNormalizedRect MediaEnginePlayer::ComputeCropUvRect(
     return MFVideoNormalizedRect{0.0f, margin, 1.0f, 1.0f - margin};
 }
 
+bool MediaEnginePlayer::TryDirectSingleTargetTransferLocked(OutputTarget& target) {
+    if (!mediaEngine_ || !target.swapChain || target.width == 0 || target.height == 0) {
+        return false;
+    }
+
+    ComPtr<ID3D11Texture2D> backBuffer;
+    HRESULT hr = target.swapChain->GetBuffer(0, IID_PPV_ARGS(&backBuffer));
+    if (FAILED(hr) || !backBuffer) {
+        if (IsDeviceRemovedHr(hr)) {
+            deviceLost_.store(true, std::memory_order_release);
+        }
+        return false;
+    }
+
+    const bool cropMode = fillModeCrop_.load(std::memory_order_acquire);
+    const MFVideoNormalizedRect srcRect = cropMode
+        ? ComputeCropUvRect(videoWidth_, videoHeight_, target.width, target.height)
+        : MFVideoNormalizedRect{0.0f, 0.0f, 1.0f, 1.0f};
+
+    RECT dstRect{0, 0, static_cast<LONG>(target.width), static_cast<LONG>(target.height)};
+    if (!cropMode && videoWidth_ > 0 && videoHeight_ > 0) {
+        if (target.rtv) {
+            static constexpr float kBlack[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+            d3dContext_->ClearRenderTargetView(target.rtv.Get(), kBlack);
+        }
+        const double videoAspect = static_cast<double>(videoWidth_) / static_cast<double>(videoHeight_);
+        const double targetAspect = static_cast<double>(target.width) / static_cast<double>(target.height);
+        if (videoAspect > targetAspect) {
+            const LONG fitH = static_cast<LONG>(std::round(static_cast<double>(target.width) / videoAspect));
+            const LONG y0 = (static_cast<LONG>(target.height) - fitH) / 2;
+            dstRect = RECT{0, y0, static_cast<LONG>(target.width), y0 + fitH};
+        } else if (videoAspect < targetAspect) {
+            const LONG fitW = static_cast<LONG>(std::round(static_cast<double>(target.height) * videoAspect));
+            const LONG x0 = (static_cast<LONG>(target.width) - fitW) / 2;
+            dstRect = RECT{x0, 0, x0 + fitW, static_cast<LONG>(target.height)};
+        }
+    }
+
+    const MFARGB borderColor{0, 0, 0, 255};
+    hr = mediaEngine_->TransferVideoFrame(backBuffer.Get(), &srcRect, &dstRect, &borderColor);
+    if (IsDeviceRemovedHr(hr)) {
+        deviceLost_.store(true, std::memory_order_release);
+        return false;
+    }
+    if (FAILED(hr)) {
+        return false;
+    }
+
+    hr = target.swapChain->Present(0, 0);
+    if (IsDeviceRemovedHr(hr)) {
+        deviceLost_.store(true, std::memory_order_release);
+    }
+    return true;
+}
+
 void MediaEnginePlayer::CaptureFrameAndBlitAllLocked() {
     if (!mediaEngine_ || outputs_.empty()) {
         return;
@@ -792,17 +1054,43 @@ void MediaEnginePlayer::CaptureFrameAndBlitAllLocked() {
             videoHeight_ = vh;
             sharedFrameSrv_.Reset();
             sharedFrameTex_.Reset();
+            sharedTexWidth_ = 0;
+            sharedTexHeight_ = 0;
             hasRenderedFrame_ = false;
         }
     }
 
+    // Zero-3D Direct Fast Path: when rendering 1 non-Span monitor, write directly into the SwapChain
+    // backbuffer without allocating sharedFrameTex_ or invoking the 3D shader pass.
+    // Exception: in Eco mode on displays > 1366px wide, use the 720p shared texture to minimize VideoProcessing load.
+    const PerformanceProfile profile = effectiveProfile_.load(std::memory_order_acquire);
+    const bool allowDirectFastPath =
+        outputs_.size() == 1 &&
+        !spanMode_ &&
+        !outputs_[0].occluded &&
+        outputs_[0].swapChain &&
+        (profile != PerformanceProfile::Eco || outputs_[0].width <= 1366);
+
+    if (allowDirectFastPath) {
+        sharedFrameSrv_.Reset();
+        sharedFrameTex_.Reset();
+        sharedTexWidth_ = 0;
+        sharedTexHeight_ = 0;
+        hasRenderedFrame_ = false;
+        if (TryDirectSingleTargetTransferLocked(outputs_[0])) {
+            usedDirectPathLast_ = true;
+            return;
+        }
+    }
+
+    usedDirectPathLast_ = false;
     if (!EnsureSharedFrameTextureLocked()) {
         return;
     }
 
-    // Transfer full native decoded video frame ONCE into VRAM shared texture.
+    // Transfer decoded video frame ONCE into the scaled VRAM shared texture.
     const MFVideoNormalizedRect fullSrc{0.0f, 0.0f, 1.0f, 1.0f};
-    const RECT dstRect{0, 0, static_cast<LONG>(videoWidth_), static_cast<LONG>(videoHeight_)};
+    const RECT dstRect{0, 0, static_cast<LONG>(sharedTexWidth_), static_cast<LONG>(sharedTexHeight_)};
     const MFARGB borderColor{0, 0, 0, 255};
 
     const HRESULT hr = mediaEngine_->TransferVideoFrame(sharedFrameTex_.Get(), &fullSrc, &dstRect, &borderColor);
@@ -913,6 +1201,10 @@ void MediaEnginePlayer::BlitToSingleTargetLocked(OutputTarget& target) {
 void MediaEnginePlayer::RenderThreadMain() {
     ComInitializer comInit(COINIT_MULTITHREADED);
 
+    LARGE_INTEGER qpcFreq{};
+    ::QueryPerformanceFrequency(&qpcFreq);
+    LARGE_INTEGER lastFrameQpc{};
+
     while (!stopRequested_.load(std::memory_order_acquire)) {
         if (deviceLost_.load(std::memory_order_acquire)) {
             if (!RecoverLostDevice()) {
@@ -934,6 +1226,7 @@ void MediaEnginePlayer::RenderThreadMain() {
                     prewarmFramePending_.store(false, std::memory_order_release);
                 }
             }
+            lastFrameQpc.QuadPart = 0;
             ::WaitForSingleObject(wakeEvent_, INFINITE);
             continue;
         }
@@ -944,11 +1237,29 @@ void MediaEnginePlayer::RenderThreadMain() {
             vblankOk = SUCCEEDED(primaryOutput_->WaitForVBlank());
         }
         if (!vblankOk || (::GetTickCount64() - t0) < 2) {
-            ::WaitForSingleObject(wakeEvent_, 16);
+            const uint32_t fps = targetFps_.load(std::memory_order_acquire);
+            const DWORD fallbackMs = fps > 0 ? std::max<DWORD>(16, 1000 / fps) : 16;
+            ::WaitForSingleObject(wakeEvent_, fallbackMs);
         }
 
         if (stopRequested_.load(std::memory_order_acquire) || paused_.load(std::memory_order_acquire)) {
             continue;
+        }
+
+        // VBlank-aligned FPS limiter (e.g. 24 FPS Eco, 30 FPS Balanced) skips redundant MF/GPU work.
+        const uint32_t fpsCap = targetFps_.load(std::memory_order_acquire);
+        LARGE_INTEGER nowQpc{};
+        if (fpsCap > 0 && qpcFreq.QuadPart > 0) {
+            ::QueryPerformanceCounter(&nowQpc);
+            if (lastFrameQpc.QuadPart != 0) {
+                const double elapsedMs =
+                    static_cast<double>(nowQpc.QuadPart - lastFrameQpc.QuadPart) * 1000.0 /
+                    static_cast<double>(qpcFreq.QuadPart);
+                const double minIntervalMs = std::max(8.0, (1000.0 / static_cast<double>(fpsCap)) - 4.0);
+                if (elapsedMs < minIntervalMs) {
+                    continue;
+                }
+            }
         }
 
         std::lock_guard lock(engineMutex_);
@@ -960,9 +1271,14 @@ void MediaEnginePlayer::RenderThreadMain() {
         const HRESULT tickHr = mediaEngine_->OnVideoStreamTick(&pts);
         if (tickHr == S_OK) {
             CaptureFrameAndBlitAllLocked();
+            if (nowQpc.QuadPart == 0 && qpcFreq.QuadPart > 0) {
+                ::QueryPerformanceCounter(&nowQpc);
+            }
+            lastFrameQpc = nowQpc;
         } else if (mediaEngine_->IsEnded()) {
             mediaEngine_->SetCurrentTime(0.0);
             mediaEngine_->Play();
+            lastFrameQpc.QuadPart = 0;
         }
     }
 }

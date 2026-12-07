@@ -57,6 +57,7 @@ public:
     DesktopHook& operator=(const DesktopHook&) = delete;
 
     [[nodiscard]] static std::vector<MonitorDescriptor> EnumerateMonitors();
+    [[nodiscard]] static bool HasMonitorLayoutChangedFast(const std::vector<MonitorDescriptor>& current) noexcept;
     [[nodiscard]] static RECT ComputePrimaryMonitorRect() noexcept;
     [[nodiscard]] static RECT ComputeVirtualBounds(const std::vector<MonitorDescriptor>& monitors) noexcept;
 
@@ -78,7 +79,8 @@ public:
     void DestroyAllRenderWindows(std::vector<DesktopSurfaceInfo>& surfaces);
 
     [[nodiscard]] static FullscreenEvaluation EvaluateFullscreen(
-        const std::vector<DesktopSurfaceInfo>& surfaces) noexcept;
+        const std::vector<DesktopSurfaceInfo>& surfaces,
+        bool includeMaximized = false) noexcept;
     [[nodiscard]] static bool IsOnBatteryPower() noexcept;
 };
 

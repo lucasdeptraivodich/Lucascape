@@ -25,10 +25,17 @@
 namespace {
 
 constexpr UINT_PTR kAttachTimerId = 1;
-constexpr UINT kAttachIntervalMs = 5;
+constexpr UINT kAttachIntervalMs = 50;
 
 constexpr UINT_PTR kHealthTimerId = 2;
 constexpr UINT kHealthIntervalMs = 500;
+
+constexpr UINT_PTR kBootSettleTimerId = 3;
+constexpr UINT_PTR kBootPriorityTimerId = 4;
+constexpr UINT kBootPriorityRestoreMs = 10000;
+
+constexpr UINT_PTR kGuiTrimTimerId = 5;
+constexpr UINT kGuiTrimDelayMs = 1500;
 
 enum class LaunchMode {
     InteractiveGui = 0,
@@ -72,10 +79,9 @@ struct VeloDeskApp {
     bool sessionLocked = false;
     bool serviceInstalled = false;
     bool serviceToggleBusy = false;
-    bool trimmedAfterReady = false;
-    bool trimmedAfterAttach = false;
+    bool bootSettlePending = false;
     int attachPollTicks = 0;
-    int backgroundTrimTicks = 0;
+    int monitorCheckTicks = 0;
     velodesk::FullscreenEvaluation lastFullscreen;
     std::unordered_set<std::wstring> missingWallpaperIds;
 };
@@ -455,13 +461,11 @@ void RebuildPlaybackTopology(VeloDeskApp& app, bool allowPrewarmOnly) {
         !app.batteryPaused &&
         !app.sessionLocked;
 
-    if (!attachedNow && allowPrewarmOnly && app.controlHwnd) {
-        app.attachPollTicks = 0;
-        ::SetTimer(app.controlHwnd, kAttachTimerId, kAttachIntervalMs, nullptr);
-    } else if (!attachedNow && app.controlHwnd) {
+    if (!attachedNow && app.controlHwnd) {
         app.attachPollTicks = 0;
         ::SetTimer(app.controlHwnd, kAttachTimerId, kAttachIntervalMs, nullptr);
     }
+    static_cast<void>(allowPrewarmOnly);
 
     const bool spanMode = (app.config.multiMonitorMode == velodesk::MultiMonitorMode::Span);
     const RECT virtualBounds = velodesk::DesktopHook::ComputeVirtualBounds(activeDescriptors);
@@ -511,9 +515,6 @@ void RebuildPlaybackTopology(VeloDeskApp& app, bool allowPrewarmOnly) {
     nextSlots.reserve(groups.size());
     std::vector<bool> oldUsed(app.playerSlots.size(), false);
 
-    app.trimmedAfterReady = false;
-    app.trimmedAfterAttach = false;
-
     for (size_t gi = 0; gi < groups.size(); ++gi) {
         const auto& grp = groups[gi];
         size_t matchIdx = app.playerSlots.size();
@@ -530,6 +531,7 @@ void RebuildPlaybackTopology(VeloDeskApp& app, bool allowPrewarmOnly) {
             oldUsed[matchIdx] = true;
             auto slot = std::move(app.playerSlots[matchIdx]);
             slot->monitorKeys = grp.monitorKeys;
+            slot->player->SetPerformanceProfile(app.config.performanceProfile);
             static_cast<void>(slot->player->SyncOutputs(grp.outputs, virtualBounds, grp.span));
             nextSlots.push_back(std::move(slot));
         } else {
@@ -538,7 +540,7 @@ void RebuildPlaybackTopology(VeloDeskApp& app, bool allowPrewarmOnly) {
             slot->spanMode = grp.span;
             slot->monitorKeys = grp.monitorKeys;
             slot->player = std::make_unique<velodesk::MediaEnginePlayer>();
-            if (slot->player->Initialize(&err)) {
+            if (slot->player->Initialize(app.config.performanceProfile, &err)) {
                 static_cast<void>(slot->player->SyncOutputs(grp.outputs, virtualBounds, grp.span));
                 const bool soundOwner = (gi == 0) && !app.config.muted;
                 static_cast<void>(slot->player->LoadSource(
@@ -629,6 +631,18 @@ void ScheduleLockScreenSync(
 }
 
 void OpenControlGui(VeloDeskApp& app) {
+    if (app.controlHwnd) {
+        ::KillTimer(app.controlHwnd, kGuiTrimTimerId);
+    }
+    if (app.bootSettlePending) {
+        app.bootSettlePending = false;
+        if (app.controlHwnd) {
+            ::KillTimer(app.controlHwnd, kBootSettleTimerId);
+            ::KillTimer(app.controlHwnd, kBootPriorityTimerId);
+        }
+        ::SetPriorityClass(::GetCurrentProcess(), NORMAL_PRIORITY_CLASS);
+        RebuildPlaybackTopology(app, false);
+    }
     RefreshMissingCache(app);
     app.gui.Show();
 
@@ -960,13 +974,19 @@ void ToggleInstantBootService(VeloDeskApp& app) {
 
 void RunHealthAndPowerChecks(VeloDeskApp& app) {
     app.tray.EnsureCreated(false);
+    if (app.bootSettlePending) {
+        return;
+    }
 
-    const auto currentMonitors = velodesk::DesktopHook::EnumerateMonitors();
-    const bool layoutChanged = !SameMonitorLayout(currentMonitors, app.monitors);
-    if (layoutChanged) {
-        RebuildPlaybackTopology(app, false);
-        app.gui.Refresh();
-    } else if (!app.surfaces.empty()) {
+    if (++app.monitorCheckTicks >= 4) {
+        app.monitorCheckTicks = 0;
+        if (velodesk::DesktopHook::HasMonitorLayoutChangedFast(app.monitors)) {
+            RebuildPlaybackTopology(app, false);
+            app.gui.Refresh();
+        }
+    }
+
+    if (!app.surfaces.empty()) {
         bool geomChanged = false;
         const bool ok = app.desktopHook.EnsureAllAttachedAndSized(app.monitors, app.surfaces, geomChanged);
         if (!ok || geomChanged) {
@@ -974,30 +994,10 @@ void RunHealthAndPowerChecks(VeloDeskApp& app) {
         }
     }
 
-    if (!app.playerSlots.empty()) {
-        const bool anyReady = AnySlotReady(app);
-        const bool allAttached = AllSurfacesAttached(app.surfaces);
-        if (!app.trimmedAfterReady && anyReady) {
-            app.trimmedAfterReady = true;
-            velodesk::TrimProcessWorkingSet();
-        }
-        if (!app.trimmedAfterAttach && allAttached && anyReady) {
-            app.trimmedAfterAttach = true;
-            velodesk::TrimProcessWorkingSet();
-        }
-        if (!app.gui.IsVisible()) {
-            if (++app.backgroundTrimTicks >= 60) {
-                app.backgroundTrimTicks = 0;
-                velodesk::TrimProcessWorkingSet();
-            }
-        } else {
-            app.backgroundTrimTicks = 0;
-        }
-    }
-
+    const bool includeMaximized = app.config.pauseOnFullscreen && app.config.pauseOnMaximized;
     const velodesk::FullscreenEvaluation nextFs =
         (app.config.pauseOnFullscreen && !app.sessionLocked && !app.surfaces.empty())
-            ? velodesk::DesktopHook::EvaluateFullscreen(app.surfaces)
+            ? velodesk::DesktopHook::EvaluateFullscreen(app.surfaces, includeMaximized)
             : velodesk::FullscreenEvaluation{};
 
     const bool newFullscreen = nextFs.anyMonitorFullscreen;
@@ -1048,12 +1048,27 @@ LRESULT CALLBACK ControlWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                     app->tray.EnsureCreated(false);
                     UpdateEffectivePlayback(*app);
                     app->gui.Refresh();
-                } else if (++app->attachPollTicks == 2000) {
-                    // After 10s of 5ms polling, step down to 100ms if desktop shell isn't running.
-                    ::SetTimer(hwnd, kAttachTimerId, 100, nullptr);
+                } else if (++app->attachPollTicks == 40) {
+                    // After 2s of 50ms polling, step down to 150ms if desktop shell isn't running.
+                    ::SetTimer(hwnd, kAttachTimerId, 150, nullptr);
                 }
             } else if (wParam == kHealthTimerId) {
                 RunHealthAndPowerChecks(*app);
+            } else if (wParam == kBootSettleTimerId) {
+                ::KillTimer(hwnd, kBootSettleTimerId);
+                if (app->bootSettlePending) {
+                    app->bootSettlePending = false;
+                    RebuildPlaybackTopology(*app, false);
+                    app->gui.Refresh();
+                }
+            } else if (wParam == kBootPriorityTimerId) {
+                ::KillTimer(hwnd, kBootPriorityTimerId);
+                ::SetPriorityClass(::GetCurrentProcess(), NORMAL_PRIORITY_CLASS);
+            } else if (wParam == kGuiTrimTimerId) {
+                ::KillTimer(hwnd, kGuiTrimTimerId);
+                if (!app->gui.IsVisible()) {
+                    velodesk::TrimProcessWorkingSet();
+                }
             }
             return 0;
 
@@ -1159,6 +1174,9 @@ LRESULT CALLBACK ControlWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         case WM_DESTROY: {
             ::KillTimer(hwnd, kAttachTimerId);
             ::KillTimer(hwnd, kHealthTimerId);
+            ::KillTimer(hwnd, kBootSettleTimerId);
+            ::KillTimer(hwnd, kBootPriorityTimerId);
+            ::KillTimer(hwnd, kGuiTrimTimerId);
             ::WTSUnRegisterSessionNotification(hwnd);
             MSG drainMsg{};
             while (::PeekMessageW(
@@ -1212,7 +1230,8 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*lp
 
     const bool isAutostart = (mode == LaunchMode::AutostartBackground);
 
-    ::SetPriorityClass(::GetCurrentProcess(), HIGH_PRIORITY_CLASS);
+    // Keep background autostart gently below normal priority for the first 10s so Explorer/boot stay responsive.
+    ::SetPriorityClass(::GetCurrentProcess(), isAutostart ? BELOW_NORMAL_PRIORITY_CLASS : NORMAL_PRIORITY_CLASS);
     EnablePerMonitorDpiAwareness();
 
     // 2. Global single-instance guard.
@@ -1270,8 +1289,20 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*lp
     ::ChangeWindowMessageFilterEx(app.controlHwnd, velodesk::WM_VELODESK_SHOW_GUI, MSGFLT_ALLOW, nullptr);
     ::WTSRegisterSessionNotification(app.controlHwnd, NOTIFY_FOR_THIS_SESSION);
 
-    // 3. Strict Fast-Path: enumerate monitors, pre-warm GPU across active outputs, and attach via 5ms loop.
-    RebuildPlaybackTopology(app, true);
+    // 3. On interactive start, attach immediately; on boot autostart, let cached_first_frame.jpg
+    //    hold 0ms static visual while Explorer/SSD settle for ~2s before spinning up hardware decode.
+    if (!isAutostart) {
+        RebuildPlaybackTopology(app, true);
+    } else {
+        app.monitors = velodesk::DesktopHook::EnumerateMonitors();
+        app.bootSettlePending = true;
+        const auto effProfile = velodesk::MediaEnginePlayer::ResolveEffectiveProfile(app.config.performanceProfile);
+        const UINT settleMs = (effProfile == velodesk::PerformanceProfile::Eco)
+            ? 3000u
+            : (effProfile == velodesk::PerformanceProfile::Quality ? 1200u : 2000u);
+        ::SetTimer(app.controlHwnd, kBootSettleTimerId, settleMs, nullptr);
+        ::SetTimer(app.controlHwnd, kBootPriorityTimerId, kBootPriorityRestoreMs, nullptr);
+    }
 
     velodesk::TrayCallbacks trayCbs;
     trayCbs.onOpenGui = [&app]() { OpenControlGui(app); };
@@ -1311,6 +1342,17 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*lp
         RebuildPlaybackTopology(app, false);
         app.gui.Refresh();
     };
+    guiCbs.onCyclePerformanceProfile = [&app]() {
+        const int nextVal = (static_cast<int>(app.config.performanceProfile) + 1) % 4;
+        app.config.performanceProfile = static_cast<velodesk::PerformanceProfile>(nextVal);
+        velodesk::ConfigManager::Save(app.config);
+        for (auto& slot : app.playerSlots) {
+            if (slot && slot->player) {
+                slot->player->SetPerformanceProfile(app.config.performanceProfile);
+            }
+        }
+        app.gui.Refresh();
+    };
     guiCbs.onSelectTargetMonitor = [&app](size_t monitorIndex) {
         if (monitorIndex < app.monitors.size()) {
             app.selectedMonitorIndex = monitorIndex;
@@ -1348,6 +1390,11 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*lp
         UpdateEffectivePlayback(app);
         app.gui.Refresh();
     };
+    guiCbs.onTogglePauseMaximized = [&app]() {
+        app.config.pauseOnMaximized = !app.config.pauseOnMaximized;
+        velodesk::ConfigManager::Save(app.config);
+        RunHealthAndPowerChecks(app);
+    };
     guiCbs.onTogglePauseBattery = [&app]() {
         app.config.pauseOnBattery = !app.config.pauseOnBattery;
         velodesk::ConfigManager::Save(app.config);
@@ -1374,7 +1421,11 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*lp
                 /*userInitiated=*/true);
         }
     };
-    guiCbs.onGuiHidden = []() { velodesk::TrimProcessWorkingSet(); };
+    guiCbs.onGuiHidden = [&app]() {
+        if (app.controlHwnd) {
+            ::SetTimer(app.controlHwnd, kGuiTrimTimerId, kGuiTrimDelayMs, nullptr);
+        }
+    };
     guiCbs.queryConfig = [&app]() { return app.config; };
     guiCbs.queryStatus = [&app]() {
         if (app.monitors.empty()) {
@@ -1402,10 +1453,14 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*lp
         st.fillModeCrop = app.config.fillModeCrop;
         st.pauseOnFullscreen = app.config.pauseOnFullscreen;
         st.fullscreenPauseScope = app.config.fullscreenPauseScope;
+        st.pauseOnMaximized = app.config.pauseOnMaximized;
         st.pauseOnBattery = app.config.pauseOnBattery;
         st.syncLockScreen = app.config.syncLockScreen;
         st.serviceInstalled = app.serviceInstalled;
         st.multiMonitorMode = app.config.multiMonitorMode;
+        st.performanceProfile = app.config.performanceProfile;
+        st.effectivePerformanceProfile =
+            velodesk::MediaEnginePlayer::ResolveEffectiveProfile(app.config.performanceProfile);
         st.selectedMonitorIndex = std::min(app.selectedMonitorIndex, app.monitors.empty() ? size_t{0} : app.monitors.size() - 1);
 
         st.monitors.reserve(app.monitors.size());
@@ -1429,8 +1484,6 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*lp
     app.gui.Initialize(hInstance, std::move(guiCbs));
     if (!isAutostart) {
         OpenControlGui(app);
-    } else {
-        velodesk::TrimProcessWorkingSet();
     }
 
     ::SetTimer(app.controlHwnd, kHealthTimerId, kHealthIntervalMs, nullptr);

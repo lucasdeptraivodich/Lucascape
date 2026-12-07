@@ -319,6 +319,32 @@ constexpr ModeMapping kMonitorModes[] = {
     return value == "all" ? FullscreenPauseScope::AllMonitors : FullscreenPauseScope::PerMonitor;
 }
 
+struct PerfProfileMapping {
+    PerformanceProfile profile;
+    std::string_view name;
+};
+
+constexpr PerfProfileMapping kPerfProfiles[] = {
+    {PerformanceProfile::Auto, "auto"},
+    {PerformanceProfile::Eco, "eco"},
+    {PerformanceProfile::Balanced, "balanced"},
+    {PerformanceProfile::Quality, "quality"},
+};
+
+[[nodiscard]] std::string_view PerformanceProfileToString(PerformanceProfile profile) noexcept {
+    for (const auto& p : kPerfProfiles) {
+        if (p.profile == profile) return p.name;
+    }
+    return "auto";
+}
+
+[[nodiscard]] PerformanceProfile ParsePerformanceProfile(std::string_view value) noexcept {
+    for (const auto& p : kPerfProfiles) {
+        if (p.name == value) return p.profile;
+    }
+    return PerformanceProfile::Auto;
+}
+
 [[nodiscard]] bool ParseMonitorBinding(JsonCursor& cur, MonitorWallpaperBinding& binding) {
     if (!cur.Consume('{')) return false;
     if (cur.Consume('}')) return true;
@@ -450,6 +476,8 @@ constexpr ModeMapping kMonitorModes[] = {
             std::string v;
             if (!cur.ParseString(v)) return false;
             cfg.fullscreenPauseScope = ParseFullscreenScope(v);
+        } else if (key == "pauseOnMaximized") {
+            if (!cur.ParseBool(cfg.pauseOnMaximized)) return false;
         } else if (key == "pauseOnBattery") {
             if (!cur.ParseBool(cfg.pauseOnBattery)) return false;
         } else if (key == "pauseOnLock") {
@@ -460,6 +488,10 @@ constexpr ModeMapping kMonitorModes[] = {
             std::string v;
             if (!cur.ParseString(v)) return false;
             cfg.multiMonitorMode = ParseMultiMonitorMode(v);
+        } else if (key == "performanceProfile") {
+            std::string v;
+            if (!cur.ParseString(v)) return false;
+            cfg.performanceProfile = ParsePerformanceProfile(v);
         } else if (key == "monitorBindings") {
             if (!cur.Consume('[')) return false;
             cfg.monitorBindings.clear();
@@ -617,10 +649,12 @@ bool ConfigManager::Save(const AppConfig& config, std::wstring* outError) {
         << "  \"fillModeCrop\": " << (config.fillModeCrop ? "true" : "false") << ",\n"
         << "  \"pauseOnFullscreen\": " << (config.pauseOnFullscreen ? "true" : "false") << ",\n"
         << "  \"fullscreenPauseScope\": \"" << FullscreenScopeToString(config.fullscreenPauseScope) << "\",\n"
+        << "  \"pauseOnMaximized\": " << (config.pauseOnMaximized ? "true" : "false") << ",\n"
         << "  \"pauseOnBattery\": " << (config.pauseOnBattery ? "true" : "false") << ",\n"
         << "  \"pauseOnLock\": " << (config.pauseOnLock ? "true" : "false") << ",\n"
         << "  \"syncLockScreen\": " << (config.syncLockScreen ? "true" : "false") << ",\n"
         << "  \"multiMonitorMode\": \"" << MultiMonitorModeToString(config.multiMonitorMode) << "\",\n"
+        << "  \"performanceProfile\": \"" << PerformanceProfileToString(config.performanceProfile) << "\",\n"
         << "  \"monitorBindings\": [\n";
 
     for (size_t i = 0; i < config.monitorBindings.size(); ++i) {

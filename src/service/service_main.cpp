@@ -142,7 +142,7 @@ void LaunchVeloDeskInSession(DWORD sessionId) {
     PROCESS_INFORMATION pi{};
     std::wstring cmdLine = L"\"" + exePath.wstring() + L"\" --autostart";
 
-    DWORD creationFlags = HIGH_PRIORITY_CLASS;
+    DWORD creationFlags = BELOW_NORMAL_PRIORITY_CLASS;
     if (hasEnv && envBlock != nullptr) {
         creationFlags |= CREATE_UNICODE_ENVIRONMENT;
     }

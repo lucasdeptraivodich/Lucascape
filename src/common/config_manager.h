@@ -27,6 +27,13 @@ enum class FullscreenPauseScope {
     AllMonitors
 };
 
+enum class PerformanceProfile {
+    Auto = 0,
+    Eco,
+    Balanced,
+    Quality
+};
+
 struct MonitorWallpaperBinding {
     std::wstring monitorKey;
     std::wstring wallpaperId;
@@ -50,10 +57,12 @@ struct AppConfig {
     bool fillModeCrop = true;
     bool pauseOnFullscreen = true;
     FullscreenPauseScope fullscreenPauseScope = FullscreenPauseScope::PerMonitor;
+    bool pauseOnMaximized = true;
     bool pauseOnBattery = false;
     bool pauseOnLock = true;
     bool syncLockScreen = true;
     MultiMonitorMode multiMonitorMode = MultiMonitorMode::SyncAll;
+    PerformanceProfile performanceProfile = PerformanceProfile::Auto;
 
     std::vector<MonitorWallpaperBinding> monitorBindings;
     std::vector<WallpaperItem> library;

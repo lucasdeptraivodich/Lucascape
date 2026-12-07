@@ -1,5 +1,7 @@
 #pragma once
 
+#include "common/config_manager.h"
+
 #include <d3d11.h>
 #include <d3d11_4.h>
 #include <dxgi1_2.h>
@@ -26,10 +28,12 @@ struct OutputTargetDesc {
 
 /**
  * @brief Hardware-accelerated D3D11 + IMFMediaEngine playback engine supporting:
- *        - Single video decode transferred once to a shared VRAM texture,
- *        - GPU quad blit across 1..N per-monitor IDXGISwapChain1 outputs (Sync/Clone or Span UV mapping),
- *        - Selective per-monitor occlusion skip (0% GPU blit cost on fullscreen monitors),
- *        - Zero-GPU/CPU sleep when paused.
+ *        - Automatic hardware-tier detection (Eco / Balanced / Quality),
+ *        - Adaptive VRAM texture scaling (720p Eco / monitor-capped Balanced / native Quality),
+ *        - Zero-3D direct SwapChain fast path for single-monitor playback,
+ *        - VBlank-aligned FPS pacing (24 FPS Eco, 30 FPS Balanced, native VBlank Quality),
+ *        - Shared VRAM blit across 1..N per-monitor IDXGISwapChain1 outputs,
+ *        - Selective per-monitor occlusion skip & zero-GPU/CPU sleep when paused.
  */
 class MediaEnginePlayer final {
 public:
@@ -39,8 +43,14 @@ public:
     MediaEnginePlayer(const MediaEnginePlayer&) = delete;
     MediaEnginePlayer& operator=(const MediaEnginePlayer&) = delete;
 
-    [[nodiscard]] bool Initialize(std::wstring* outError = nullptr);
+    [[nodiscard]] static PerformanceProfile ResolveEffectiveProfile(PerformanceProfile requested) noexcept;
+
+    [[nodiscard]] bool Initialize(
+        PerformanceProfile effectiveProfile,
+        std::wstring* outError = nullptr);
     void Shutdown();
+
+    void SetPerformanceProfile(PerformanceProfile effectiveProfile);
 
     [[nodiscard]] bool SyncOutputs(
         const std::vector<OutputTargetDesc>& desiredOutputs,
@@ -85,11 +95,13 @@ private:
 
     [[nodiscard]] bool CreateD3DDeviceAndPipeline(std::wstring* outError);
     [[nodiscard]] bool CreateMediaEngine(std::wstring* outError);
+    void ComputeDesiredSharedTextureSizeLocked(UINT& outW, UINT& outH) const noexcept;
     [[nodiscard]] bool EnsureSharedFrameTextureLocked();
     [[nodiscard]] bool CreateTargetSwapChainLocked(OutputTarget& target);
     [[nodiscard]] bool RecoverLostDevice();
     void RenderThreadMain();
     void CaptureFrameAndBlitAllLocked();
+    [[nodiscard]] bool TryDirectSingleTargetTransferLocked(OutputTarget& target);
     void BlitToAllTargetsLocked();
     void BlitToSingleTargetLocked(OutputTarget& target);
     [[nodiscard]] static MFVideoNormalizedRect ComputeCropUvRect(
@@ -103,8 +115,11 @@ private:
     bool spanMode_ = false;
     UINT videoWidth_ = 0;
     UINT videoHeight_ = 0;
+    UINT sharedTexWidth_ = 0;
+    UINT sharedTexHeight_ = 0;
     UINT resetToken_ = 0;
     bool hasRenderedFrame_ = false;
+    bool usedDirectPathLast_ = false;
 
     Microsoft::WRL::ComPtr<ID3D11Device> d3dDevice_;
     Microsoft::WRL::ComPtr<ID3D11DeviceContext> d3dContext_;
@@ -133,6 +148,8 @@ private:
 
     double currentVolume_ = 0.50;
 
+    std::atomic<PerformanceProfile> effectiveProfile_{PerformanceProfile::Balanced};
+    std::atomic<uint32_t> targetFps_{30};
     std::atomic<bool> stopRequested_{false};
     std::atomic<bool> paused_{false};
     std::atomic<bool> prewarmFramePending_{false};
