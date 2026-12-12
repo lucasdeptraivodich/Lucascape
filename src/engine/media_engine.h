@@ -66,6 +66,7 @@ public:
 
     void SetPaused(bool paused);
     void SetMuted(bool muted, double volume);
+    void SetFillModeCrop(bool crop);
 
     [[nodiscard]] bool IsReady() const noexcept { return mediaReady_.load(std::memory_order_acquire); }
     [[nodiscard]] bool HasError() const noexcept { return mediaError_.load(std::memory_order_acquire); }

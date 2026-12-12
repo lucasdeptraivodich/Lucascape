@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.20)
 
 project(LucasWallpaper
-    VERSION 1.0.0
+    VERSION 2.0.0
     DESCRIPTION "Zero-latency Windows 10/11 single-binary live wallpaper engine, service, and Direct2D GUI"
     LANGUAGES CXX RC
 )
@@ -54,6 +54,7 @@ add_executable(LucasWallpaper WIN32
     src/engine/mp4_defragmenter.cpp
     src/ui/gui_window.h
     src/ui/gui_window.cpp
+    src/ui/ui_tokens.h
     src/ui/tray_icon.h
     src/ui/tray_icon.cpp
 )

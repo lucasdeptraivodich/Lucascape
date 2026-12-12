@@ -6,7 +6,7 @@
 
 <p align="center">
   <b>Phần mềm hình nền động <code>.mp4</code> siêu nhẹ, khởi động tức thì 0ms cho Windows 10 &amp; Windows 11</b><br/>
-  Viết thuần bằng C++20, Win32 API, Direct3D 11, Direct2D và Windows Media Foundation — chỉ <b>1 file <code>LucasWallpaper.exe</code> duy nhất</b> (~870 KB).
+  Viết thuần bằng C++20, Win32 API, Direct3D 11, Direct2D và Windows Media Foundation — chỉ <b>1 file <code>LucasWallpaper.exe</code> duy nhất</b> (~945 KB).
 </p>
 
 <p align="center">
@@ -68,7 +68,7 @@ flowchart LR
 4. **Tự động tiết kiệm tài nguyên:**
    - **Toàn màn hình / Chơi game:** Mỗi `500ms`, kiểm tra nếu có ứng dụng/game chạy toàn màn hình che kín màn hình chính → tạm dừng `IMFMediaEngine` và đưa luồng render vào trạng thái ngủ (`WaitForSingleObject`), giảm mức sử dụng GPU xuống **0%**.
    - **Dùng pin / Khóa máy:** Lắng nghe `WM_WTSSESSION_CHANGE` (`Win + L`) và `WM_POWERBROADCAST` để tạm dừng ngay lập tức khi khóa máy hoặc khi rút sạc (nếu bật *Pause on Battery*).
-   - **Giao diện Lazy-Load:** Khi chạy `--autostart`, giao diện Direct2D không được khởi tạo. Khi bạn đóng cửa sổ `[X]` để ẩn xuống khay hệ thống, toàn bộ `ID2D1Bitmap` thumbnail, `ID2D1HwndRenderTarget` và các factory của Direct2D/WIC bị hủy sạch và gọi `SetProcessWorkingSetSize(-1, -1)` để giữ RAM ở mức tối thiểu.
+   - **Giao diện Dark-First Neutral & Song ngữ Việt / Anh:** Thiết kế 3 cột studio (`#121214` / `#1C1C1F` kết hợp hiệu ứng Windows 11 Mica), thanh tìm kiếm & bộ lọc nhanh (`Tất cả`, `Ảnh tĩnh`, `Ảnh động`, `4K`, `Siêu rộng`), cột **Preview Inspector** xem thông số (`Độ phân giải`, `FPS`, `Dung lượng`), chọn màn hình mục tiêu và tùy chọn **Monochrome Pro** hoặc **Dynamic Accent** tự trích xuất màu chủ đạo từ hình nền (hỗ trợ chuyển nhanh Tiếng Việt / English).
 
 ---
 
@@ -127,7 +127,8 @@ LucasWallpaper/
 │   │   ├── media_engine.h/.cpp   # Bộ phát D3D11 + IMFMediaEngine (1 render target tái sử dụng)
 │   │   └── frame_extractor.h/.cpp# Tách frame 00:00.000 (gốc cho desktop, 320px cho thư viện)
 │   └── ui/
-│       ├── gui_window.h/.cpp     # Giao diện Dark-Mode Direct2D lazy-load + drag-and-drop
-│       └── tray_icon.h/.cpp      # Biểu tượng & menu khay hệ thống
+│       ├── ui_tokens.h           # Hệ thống color token Dark-First Neutral, Dynamic Accent & từ điển Việt/Anh
+│       ├── gui_window.h/.cpp     # Giao diện 3 cột Direct2D + Windows 11 Mica lazy-load & Preview Inspector
+│       └── tray_icon.h/.cpp      # Biểu tượng & menu khay hệ thống (Việt / Anh)
 └── CMakeLists.txt
 ```

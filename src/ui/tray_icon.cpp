@@ -70,7 +70,7 @@ bool TrayIcon::EnsureCreated(bool forceReadd) {
     nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
     nid.uCallbackMessage = kCallbackMessage;
     nid.hIcon = trayIconHandle_ ? trayIconHandle_ : ::LoadIconW(nullptr, IDI_APPLICATION);
-    ::wcscpy_s(nid.szTip, L"Lucas Wallpaper - H\u00ecnh n\u1ec1n \u0111\u1ed9ng");
+    ::wcscpy_s(nid.szTip, L"Lucas Wallpaper");
 
     if (created_) {
         if (::Shell_NotifyIconW(NIM_MODIFY, &nid) != FALSE) {
@@ -124,16 +124,25 @@ void TrayIcon::ShowContextMenu() {
 
     const bool paused = callbacks_.queryPaused ? callbacks_.queryPaused() : false;
     const bool muted = callbacks_.queryMuted ? callbacks_.queryMuted() : true;
+    const bool english = callbacks_.queryEnglish ? callbacks_.queryEnglish() : false;
 
     HMENU menu = ::CreatePopupMenu();
     if (!menu) return;
 
-    ::AppendMenuW(menu, MF_STRING, IDM_OPEN_GUI, L"M\u1edf Lucas Wallpaper");
+    ::AppendMenuW(menu, MF_STRING, IDM_OPEN_GUI, english ? L"Open Lucas Wallpaper" : L"M\u1edf Lucas Wallpaper");
     ::AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    ::AppendMenuW(menu, MF_STRING, IDM_TOGGLE_PAUSE, paused ? L"Ti\u1ebfp t\u1ee5c ph\u00e1t" : L"T\u1ea1m d\u1eebng");
-    ::AppendMenuW(menu, MF_STRING, IDM_TOGGLE_MUTE, muted ? L"B\u1eadt \u00e2m thanh" : L"T\u1eaft ti\u1ebfng");
+    ::AppendMenuW(
+        menu,
+        MF_STRING,
+        IDM_TOGGLE_PAUSE,
+        english ? (paused ? L"Resume" : L"Pause") : (paused ? L"Ti\u1ebfp t\u1ee5c ph\u00e1t" : L"T\u1ea1m d\u1eebng"));
+    ::AppendMenuW(
+        menu,
+        MF_STRING,
+        IDM_TOGGLE_MUTE,
+        english ? (muted ? L"Unmute" : L"Mute") : (muted ? L"B\u1eadt \u00e2m thanh" : L"T\u1eaft ti\u1ebfng"));
     ::AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    ::AppendMenuW(menu, MF_STRING, IDM_EXIT_APP, L"Tho\u00e1t Lucas Wallpaper");
+    ::AppendMenuW(menu, MF_STRING, IDM_EXIT_APP, english ? L"Exit Lucas Wallpaper" : L"Tho\u00e1t Lucas Wallpaper");
 
     ::SetMenuDefaultItem(menu, IDM_OPEN_GUI, FALSE);
     ::SetForegroundWindow(ownerHwnd_);

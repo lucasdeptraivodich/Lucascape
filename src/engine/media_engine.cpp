@@ -923,6 +923,20 @@ void MediaEnginePlayer::SetMuted(bool muted, double volume) {
     }
 }
 
+void MediaEnginePlayer::SetFillModeCrop(bool crop) {
+    const bool prev = fillModeCrop_.exchange(crop, std::memory_order_acq_rel);
+    if (prev == crop) {
+        return;
+    }
+    {
+        std::lock_guard lock(engineMutex_);
+        RedrawCurrentFrameLocked();
+    }
+    if (wakeEvent_) {
+        ::SetEvent(wakeEvent_);
+    }
+}
+
 void MediaEnginePlayer::OnMediaEngineEvent(DWORD event) {
     switch (event) {
         case MF_MEDIA_ENGINE_EVENT_LOADEDMETADATA:

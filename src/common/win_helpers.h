@@ -34,6 +34,7 @@ inline constexpr UINT WM_LUCASWALLPAPER_SHOW_GUI = WM_APP + 10;
 inline constexpr UINT WM_LUCASWALLPAPER_LOCKSYNC_RESULT = WM_APP + 11;
 inline constexpr UINT WM_LUCASWALLPAPER_IMPORT_RESULT = WM_APP + 12;
 inline constexpr UINT WM_LUCASWALLPAPER_SERVICE_TOGGLED = WM_APP + 13;
+inline constexpr UINT WM_LUCASWALLPAPER_METADATA_RESULT = WM_APP + 14;
 
 /**
  * @brief RAII guard for COM apartment initialization.

@@ -613,6 +613,178 @@ bool ExtractWallpaperPreviewToJpeg(
     return ExtractFirstFrameToJpeg(videoPath, outputJpegPath, maxWidth, jpegQuality, outError);
 }
 
+bool ProbeWallpaperMetadata(
+    const std::wstring& stillImagePath,
+    const std::wstring& videoPath,
+    WallpaperMediaMetadata& outMeta) {
+
+    outMeta = WallpaperMediaMetadata{};
+    std::error_code ec;
+    const std::wstring& primaryPath = !videoPath.empty() ? videoPath : stillImagePath;
+    if (primaryPath.empty() || !std::filesystem::exists(primaryPath, ec)) {
+        return false;
+    }
+
+    const uint64_t fsize = std::filesystem::file_size(primaryPath, ec);
+    if (!ec) {
+        outMeta.fileSizeBytes = fsize;
+    }
+
+    ComInitializer comInit(COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    if (!comInit) {
+        return outMeta.fileSizeBytes > 0;
+    }
+
+    if (videoPath.empty()) {
+        ComPtr<IWICImagingFactory> wicFactory;
+        if (FAILED(::CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&wicFactory)))) {
+            return outMeta.fileSizeBytes > 0;
+        }
+        ComPtr<IWICBitmapDecoder> decoder;
+        ComPtr<IWICBitmapFrameDecode> frame;
+        UINT w = 0, h = 0;
+        if (SUCCEEDED(wicFactory->CreateDecoderFromFilename(
+                stillImagePath.c_str(), nullptr, GENERIC_READ, WICDecodeMetadataCacheOnLoad, &decoder)) &&
+            SUCCEEDED(decoder->GetFrame(0, &frame)) &&
+            SUCCEEDED(frame->GetSize(&w, &h)) && w > 0 && h > 0) {
+            const WICBitmapTransformOptions xform = QueryExifTransform(frame.Get());
+            if (xform == WICBitmapTransformRotate90 || xform == WICBitmapTransformRotate270) {
+                std::swap(w, h);
+            }
+            outMeta.width = w;
+            outMeta.height = h;
+            return true;
+        }
+        return outMeta.fileSizeBytes > 0;
+    }
+
+    MfScopeGuard mfScope;
+    if (!mfScope.ok) {
+        return outMeta.fileSizeBytes > 0;
+    }
+
+    ComPtr<IMFSourceReader> reader;
+    if (FAILED(::MFCreateSourceReaderFromURL(videoPath.c_str(), nullptr, &reader)) || !reader) {
+        return outMeta.fileSizeBytes > 0;
+    }
+    ComPtr<IMFMediaType> nativeType;
+    if (FAILED(reader->GetNativeMediaType(
+            static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM), 0, &nativeType)) || !nativeType) {
+        return outMeta.fileSizeBytes > 0;
+    }
+
+    UINT32 w = 0, h = 0;
+    if (SUCCEEDED(::MFGetAttributeSize(nativeType.Get(), MF_MT_FRAME_SIZE, &w, &h)) && w > 0 && h > 0) {
+        outMeta.width = w;
+        outMeta.height = h;
+    }
+    UINT32 fpsNum = 0, fpsDen = 0;
+    if (SUCCEEDED(::MFGetAttributeRatio(nativeType.Get(), MF_MT_FRAME_RATE, &fpsNum, &fpsDen)) &&
+        fpsNum > 0 && fpsDen > 0) {
+        const uint32_t rounded = static_cast<uint32_t>((static_cast<uint64_t>(fpsNum) + fpsDen / 2) / fpsDen);
+        if (rounded > 0 && rounded <= 480) {
+            outMeta.fps = rounded;
+        }
+    }
+    return outMeta.width > 0 || outMeta.fileSizeBytes > 0;
+}
+
+uint32_t ExtractDominantAccentColorRgb(
+    const uint8_t* bgraPixels,
+    UINT width,
+    UINT height,
+    UINT strideBytes) noexcept {
+
+    constexpr uint32_t kFallbackRgb = 0x0EA5E9;
+    if (!bgraPixels || width == 0 || height == 0 || strideBytes < width * 4) {
+        return kFallbackRgb;
+    }
+
+    struct HueBucket {
+        double rSum = 0.0;
+        double gSum = 0.0;
+        double bSum = 0.0;
+        double weight = 0.0;
+    };
+    HueBucket buckets[12]{};
+    double totalWeight = 0.0;
+    size_t sampleCount = 0;
+
+    const UINT stepX = std::max(1u, width / 48u);
+    const UINT stepY = std::max(1u, height / 27u);
+    for (UINT y = stepY / 2; y < height; y += stepY) {
+        const uint8_t* row = bgraPixels + static_cast<size_t>(y) * strideBytes;
+        for (UINT x = stepX / 2; x < width; x += stepX) {
+            ++sampleCount;
+            const uint8_t* px = row + static_cast<size_t>(x) * 4;
+            const uint8_t a = px[3];
+            if (a < 16) continue;
+
+            const auto unpremul = [a](uint8_t c) -> float {
+                if (a == 255) return static_cast<float>(c);
+                return std::min(255.0f, static_cast<float>(c) * 255.0f / static_cast<float>(a));
+            };
+            const float b = unpremul(px[0]);
+            const float g = unpremul(px[1]);
+            const float r = unpremul(px[2]);
+
+            const float maxC = std::max({r, g, b});
+            const float minC = std::min({r, g, b});
+            const float delta = maxC - minC;
+            if (maxC < 38.0f || delta < 28.0f) continue;
+
+            const float sat = delta / maxC;
+            const float val = maxC / 255.0f;
+            float hue = 0.0f;
+            if (maxC == r) {
+                hue = 60.0f * ((g - b) / delta + (g < b ? 6.0f : 0.0f));
+            } else if (maxC == g) {
+                hue = 60.0f * ((b - r) / delta + 2.0f);
+            } else {
+                hue = 60.0f * ((r - g) / delta + 4.0f);
+            }
+            const int bucketIdx = std::clamp(static_cast<int>(hue / 30.0f), 0, 11);
+            const double w = static_cast<double>(sat * sat * (0.4f + 0.6f * val));
+            buckets[bucketIdx].rSum += r * w;
+            buckets[bucketIdx].gSum += g * w;
+            buckets[bucketIdx].bSum += b * w;
+            buckets[bucketIdx].weight += w;
+            totalWeight += w;
+        }
+    }
+
+    if (sampleCount == 0 || totalWeight < static_cast<double>(sampleCount) * 0.03) {
+        return kFallbackRgb;
+    }
+
+    const HueBucket* best = &buckets[0];
+    for (int i = 1; i < 12; ++i) {
+        if (buckets[i].weight > best->weight) {
+            best = &buckets[i];
+        }
+    }
+    if (best->weight <= 0.0) {
+        return kFallbackRgb;
+    }
+
+    double r = best->rSum / best->weight;
+    double g = best->gSum / best->weight;
+    double b = best->bSum / best->weight;
+    const double peak = std::max({r, g, b});
+    if (peak > 1.0 && peak < 156.0) {
+        // Lift dark accents cleanly so badges and primary CTAs stay crisp against #121214.
+        const double lift = 156.0 / peak;
+        r = std::min(255.0, r * lift);
+        g = std::min(255.0, g * lift);
+        b = std::min(255.0, b * lift);
+    }
+
+    const uint32_t ri = static_cast<uint32_t>(std::clamp(std::lround(r), 0L, 255L));
+    const uint32_t gi = static_cast<uint32_t>(std::clamp(std::lround(g), 0L, 255L));
+    const uint32_t bi = static_cast<uint32_t>(std::clamp(std::lround(b), 0L, 255L));
+    return (ri << 16) | (gi << 8) | bi;
+}
+
 namespace {
 
 [[nodiscard]] std::wstring NormalizeAbsPath(const std::wstring& path) {

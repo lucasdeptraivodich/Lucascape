@@ -13,6 +13,7 @@ struct TrayCallbacks {
     std::function<void()> onExitApp;
     std::function<bool()> queryPaused;
     std::function<bool()> queryMuted;
+    std::function<bool()> queryEnglish;
 };
 
 /**

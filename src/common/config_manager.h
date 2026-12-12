@@ -1,10 +1,16 @@
 #pragma once
 
+#include <cstdint>
 #include <filesystem>
 #include <string>
 #include <vector>
 
 namespace velodesk {
+
+enum class AppLanguage {
+    Vietnamese = 0,
+    English
+};
 
 struct WallpaperItem {
     std::wstring id;
@@ -13,6 +19,12 @@ struct WallpaperItem {
     std::wstring stillImagePath;
     std::wstring thumbPath;
     bool isLivePhoto = false;
+    bool favorite = false;
+    uint32_t width = 0;
+    uint32_t height = 0;
+    uint32_t fps = 0;
+    uint64_t fileSizeBytes = 0;
+    uint32_t dominantColorRgb = 0;
 
     [[nodiscard]] bool IsStaticImage() const noexcept {
         return videoPath.empty() && !stillImagePath.empty();
@@ -60,6 +72,8 @@ struct AppConfig {
     bool pauseOnLock = true;
     bool syncLockScreen = true;
     MultiMonitorMode multiMonitorMode = MultiMonitorMode::SyncAll;
+    AppLanguage language = AppLanguage::Vietnamese;
+    bool dynamicAccent = false;
 
     std::vector<MonitorWallpaperBinding> monitorBindings;
     std::vector<WallpaperItem> library;

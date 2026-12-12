@@ -320,6 +320,18 @@ constexpr EnumNamePair<MultiMonitorMode> kMonitorModes[] = {
     {MultiMonitorMode::PerMonitor, "per_monitor"},
 };
 
+constexpr EnumNamePair<AppLanguage> kLanguages[] = {
+    {AppLanguage::Vietnamese, "vi"},
+    {AppLanguage::English, "en"},
+};
+
+[[nodiscard]] bool ParseUInt64Field(JsonCursor& cur, uint64_t& out) {
+    double v = 0.0;
+    if (!cur.ParseDouble(v) || v < 0.0) return false;
+    out = static_cast<uint64_t>(v);
+    return true;
+}
+
 [[nodiscard]] std::string_view FullscreenScopeToString(FullscreenPauseScope scope) noexcept {
     return scope == FullscreenPauseScope::AllMonitors ? "all" : "per_monitor";
 }
@@ -380,6 +392,26 @@ constexpr EnumNamePair<MultiMonitorMode> kMonitorModes[] = {
             if (!ParseWideField(cur, item.thumbPath)) return false;
         } else if (key == "isLivePhoto") {
             if (!cur.ParseBool(item.isLivePhoto)) return false;
+        } else if (key == "favorite") {
+            if (!cur.ParseBool(item.favorite)) return false;
+        } else if (key == "width") {
+            uint64_t v = 0;
+            if (!ParseUInt64Field(cur, v)) return false;
+            item.width = static_cast<uint32_t>(v);
+        } else if (key == "height") {
+            uint64_t v = 0;
+            if (!ParseUInt64Field(cur, v)) return false;
+            item.height = static_cast<uint32_t>(v);
+        } else if (key == "fps") {
+            uint64_t v = 0;
+            if (!ParseUInt64Field(cur, v)) return false;
+            item.fps = static_cast<uint32_t>(v);
+        } else if (key == "fileSizeBytes") {
+            if (!ParseUInt64Field(cur, item.fileSizeBytes)) return false;
+        } else if (key == "dominantColorRgb") {
+            uint64_t v = 0;
+            if (!ParseUInt64Field(cur, v)) return false;
+            item.dominantColorRgb = static_cast<uint32_t>(v & 0xFFFFFFu);
         } else {
             if (!cur.SkipValue()) return false;
         }
@@ -450,6 +482,12 @@ constexpr EnumNamePair<MultiMonitorMode> kMonitorModes[] = {
             std::string v;
             if (!cur.ParseString(v)) return false;
             cfg.multiMonitorMode = ParseEnum(kMonitorModes, v, MultiMonitorMode::SyncAll);
+        } else if (key == "language") {
+            std::string v;
+            if (!cur.ParseString(v)) return false;
+            cfg.language = ParseEnum(kLanguages, v, AppLanguage::Vietnamese);
+        } else if (key == "dynamicAccent") {
+            if (!cur.ParseBool(cfg.dynamicAccent)) return false;
         } else if (key == "monitorBindings") {
             if (!cur.Consume('[')) return false;
             cfg.monitorBindings.clear();
@@ -595,6 +633,8 @@ std::string ConfigManager::Serialize(const AppConfig& config) {
         << "  \"pauseOnLock\": " << (config.pauseOnLock ? "true" : "false") << ",\n"
         << "  \"syncLockScreen\": " << (config.syncLockScreen ? "true" : "false") << ",\n"
         << "  \"multiMonitorMode\": \"" << EnumToString(kMonitorModes, config.multiMonitorMode, "sync") << "\",\n"
+        << "  \"language\": \"" << EnumToString(kLanguages, config.language, "vi") << "\",\n"
+        << "  \"dynamicAccent\": " << (config.dynamicAccent ? "true" : "false") << ",\n"
         << "  \"monitorBindings\": [\n";
 
     for (size_t i = 0; i < config.monitorBindings.size(); ++i) {
@@ -618,7 +658,13 @@ std::string ConfigManager::Serialize(const AppConfig& config) {
             << "      \"videoPath\": \"" << EscapeJson(WideToUtf8(item.videoPath)) << "\",\n"
             << "      \"stillImagePath\": \"" << EscapeJson(WideToUtf8(item.stillImagePath)) << "\",\n"
             << "      \"thumbPath\": \"" << EscapeJson(WideToUtf8(item.thumbPath)) << "\",\n"
-            << "      \"isLivePhoto\": " << (item.isLivePhoto ? "true" : "false") << "\n"
+            << "      \"isLivePhoto\": " << (item.isLivePhoto ? "true" : "false") << ",\n"
+            << "      \"favorite\": " << (item.favorite ? "true" : "false") << ",\n"
+            << "      \"width\": " << item.width << ",\n"
+            << "      \"height\": " << item.height << ",\n"
+            << "      \"fps\": " << item.fps << ",\n"
+            << "      \"fileSizeBytes\": " << item.fileSizeBytes << ",\n"
+            << "      \"dominantColorRgb\": " << (item.dominantColorRgb & 0xFFFFFFu) << "\n"
             << "    }" << (i + 1 < config.library.size() ? "," : "") << "\n";
     }
 

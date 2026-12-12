@@ -55,6 +55,31 @@ namespace velodesk {
     float jpegQuality = 0.90f,
     std::wstring* outError = nullptr);
 
+struct WallpaperMediaMetadata {
+    uint32_t width = 0;
+    uint32_t height = 0;
+    uint32_t fps = 0;
+    uint64_t fileSizeBytes = 0;
+};
+
+/**
+ * @brief Reads lightweight media dimensions, frame rate (videos), and file size on disk.
+ */
+[[nodiscard]] bool ProbeWallpaperMetadata(
+    const std::wstring& stillImagePath,
+    const std::wstring& videoPath,
+    WallpaperMediaMetadata& outMeta);
+
+/**
+ * @brief Extracts the most dominant vibrant color from tightly packed BGRA/PBGRA pixels,
+ *        returning 0x0EA5E9 when pixels are monochrome or empty.
+ */
+[[nodiscard]] uint32_t ExtractDominantAccentColorRgb(
+    const uint8_t* bgraPixels,
+    UINT width,
+    UINT height,
+    UINT strideBytes) noexcept;
+
 struct LockSyncResultPayload {
     std::wstring wallpaperId;
     bool succeeded = false;

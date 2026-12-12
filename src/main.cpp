@@ -50,6 +50,15 @@ struct ImportBatchResultPayload {
     std::wstring firstError;
 };
 
+struct MetadataBackfillEntry {
+    std::wstring id;
+    velodesk::WallpaperMediaMetadata meta;
+};
+
+struct MetadataBackfillResultPayload {
+    std::vector<MetadataBackfillEntry> entries;
+};
+
 struct MediaPlayerSlot {
     std::wstring mediaPath;
     bool isStaticImage = false;
@@ -911,6 +920,10 @@ void ProcessDroppedOrPickedInputs(LucasWallpaperApp& app, const std::vector<std:
                 continue;
             }
 
+            velodesk::WallpaperMediaMetadata meta;
+            static_cast<void>(velodesk::ProbeWallpaperMetadata(
+                resolvedStill.wstring(), effectiveVideo.wstring(), meta));
+
             velodesk::WallpaperItem item;
             item.id = id;
             item.name = (!resolvedVideo.empty() ? resolvedVideo : resolvedStill).stem().wstring();
@@ -918,6 +931,10 @@ void ProcessDroppedOrPickedInputs(LucasWallpaperApp& app, const std::vector<std:
             item.stillImagePath = resolvedStill.wstring();
             item.thumbPath = thumbPath.wstring();
             item.isLivePhoto = isLivePhoto;
+            item.width = meta.width;
+            item.height = meta.height;
+            item.fps = meta.fps;
+            item.fileSizeBytes = meta.fileSizeBytes;
             payload->addedItems.push_back(std::move(item));
         }
 
@@ -1055,6 +1072,43 @@ void ToggleInstantBootService(LucasWallpaperApp& app) {
         app.serviceInstalled = velodesk::IsLucasWallpaperServiceInstalled();
         app.gui.Refresh();
     }
+}
+
+void StartLegacyMetadataBackfill(LucasWallpaperApp& app) {
+    struct ProbeTarget {
+        std::wstring id;
+        std::wstring stillPath;
+        std::wstring videoPath;
+    };
+    std::vector<ProbeTarget> pending;
+    for (const auto& item : app.config.library) {
+        if (item.width == 0 || item.fileSizeBytes == 0) {
+            pending.push_back({item.id, item.stillImagePath, item.videoPath});
+        }
+    }
+    if (pending.empty() || !app.controlHwnd) {
+        return;
+    }
+
+    HWND ctrlHwnd = app.controlHwnd;
+    std::thread([pending = std::move(pending), ctrlHwnd]() {
+        auto payload = std::make_unique<MetadataBackfillResultPayload>();
+        for (const auto& p : pending) {
+            velodesk::WallpaperMediaMetadata meta;
+            if (velodesk::ProbeWallpaperMetadata(p.stillPath, p.videoPath, meta)) {
+                payload->entries.push_back({p.id, meta});
+            }
+        }
+        if (!payload->entries.empty() && ctrlHwnd && ::IsWindow(ctrlHwnd)) {
+            if (::PostMessageW(
+                    ctrlHwnd,
+                    velodesk::WM_LUCASWALLPAPER_METADATA_RESULT,
+                    0,
+                    reinterpret_cast<LPARAM>(payload.get()))) {
+                payload.release();
+            }
+        }
+    }).detach();
 }
 
 void RunHealthAndPowerChecks(LucasWallpaperApp& app) {
@@ -1213,10 +1267,16 @@ LRESULT CALLBACK ControlWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                     velodesk::ConfigManager::Save(app->config);
                 }
                 if (result->userInitiated) {
-                    app->gui.SetNotice(L"\u0110\u00e3 \u0111\u1ed3ng b\u1ed9 khung h\u00ecnh \u0111\u1ea7u l\u00ean m\u00e0n h\u00ecnh kh\u00f3a!");
+                    const bool en = (app->config.language == velodesk::AppLanguage::English);
+                    app->gui.SetNotice(
+                        en ? L"First frame synced to Windows Lock Screen!"
+                           : L"\u0110\u00e3 \u0111\u1ed3ng b\u1ed9 khung h\u00ecnh \u0111\u1ea7u l\u00ean m\u00e0n h\u00ecnh kh\u00f3a!");
                 }
             } else if (!result->error.empty()) {
-                app->gui.SetNotice(L"L\u1ed7i \u0111\u1ed3ng b\u1ed9 m\u00e0n h\u00ecnh kh\u00f3a: " + result->error);
+                const bool en = (app->config.language == velodesk::AppLanguage::English);
+                app->gui.SetNotice(
+                    (en ? L"Lock screen sync failed: " : L"L\u1ed7i \u0111\u1ed3ng b\u1ed9 m\u00e0n h\u00ecnh kh\u00f3a: ") +
+                    result->error);
             }
             return 0;
         }
@@ -1233,7 +1293,10 @@ LRESULT CALLBACK ControlWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                     return existing.id == item.id;
                 });
                 if (it != app->config.library.end()) {
-                    *it = item;
+                    velodesk::WallpaperItem updated = item;
+                    updated.favorite = it->favorite;
+                    updated.dominantColorRgb = it->dominantColorRgb;
+                    *it = std::move(updated);
                 } else {
                     app->config.library.insert(app->config.library.begin(), item);
                 }
@@ -1242,9 +1305,38 @@ LRESULT CALLBACK ControlWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 app->gui.ClearNotice();
                 ActivateWallpaperItem(*app, result->addedItems.back(), app->targetMonitorIndex);
             } else if (!result->firstError.empty()) {
-                app->gui.SetNotice(L"Kh\u00f4ng th\u1ec3 \u0111\u1ecdc t\u1ec7p h\u00ecnh n\u1ec1n: " + result->firstError);
+                const bool en = (app->config.language == velodesk::AppLanguage::English);
+                app->gui.SetNotice(
+                    (en ? L"Unable to read wallpaper file: " : L"Kh\u00f4ng th\u1ec3 \u0111\u1ecdc t\u1ec7p h\u00ecnh n\u1ec1n: ") +
+                    result->firstError);
             }
             velodesk::TrimProcessWorkingSet();
+            return 0;
+        }
+
+        case velodesk::WM_LUCASWALLPAPER_METADATA_RESULT: {
+            std::unique_ptr<MetadataBackfillResultPayload> result(
+                reinterpret_cast<MetadataBackfillResultPayload*>(lParam));
+            if (!result) {
+                return 0;
+            }
+            bool dirty = false;
+            for (const auto& entry : result->entries) {
+                auto it = std::find_if(app->config.library.begin(), app->config.library.end(), [&](const auto& item) {
+                    return item.id == entry.id;
+                });
+                if (it != app->config.library.end()) {
+                    it->width = entry.meta.width;
+                    it->height = entry.meta.height;
+                    it->fps = entry.meta.fps;
+                    it->fileSizeBytes = entry.meta.fileSizeBytes;
+                    dirty = true;
+                }
+            }
+            if (dirty) {
+                velodesk::ConfigManager::Save(app->config);
+                app->gui.Refresh();
+            }
             return 0;
         }
 
@@ -1277,6 +1369,14 @@ LRESULT CALLBACK ControlWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                        velodesk::WM_LUCASWALLPAPER_IMPORT_RESULT,
                        PM_REMOVE)) {
                 delete reinterpret_cast<ImportBatchResultPayload*>(drainMsg.lParam);
+            }
+            while (::PeekMessageW(
+                       &drainMsg,
+                       hwnd,
+                       velodesk::WM_LUCASWALLPAPER_METADATA_RESULT,
+                       velodesk::WM_LUCASWALLPAPER_METADATA_RESULT,
+                       PM_REMOVE)) {
+                delete reinterpret_cast<MetadataBackfillResultPayload*>(drainMsg.lParam);
             }
             app->tray.Destroy();
             app->gui.Destroy();
@@ -1402,6 +1502,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*lp
     trayCbs.onExitApp = [&app]() { ::DestroyWindow(app.controlHwnd); };
     trayCbs.queryPaused = [&app]() { return app.config.userPaused; };
     trayCbs.queryMuted = [&app]() { return app.config.muted; };
+    trayCbs.queryEnglish = [&app]() { return app.config.language == velodesk::AppLanguage::English; };
     app.tray.Create(app.controlHwnd, hInstance, std::move(trayCbs));
 
     velodesk::GuiCallbacks guiCbs;
@@ -1416,6 +1517,16 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*lp
         }
     };
     guiCbs.onDeleteWallpaper = [&app](const std::wstring& id) { DeleteWallpaperFromLibrary(app, id); };
+    guiCbs.onToggleFavorite = [&app](const std::wstring& id) {
+        auto it = std::find_if(app.config.library.begin(), app.config.library.end(), [&](const auto& item) {
+            return item.id == id;
+        });
+        if (it != app.config.library.end()) {
+            it->favorite = !it->favorite;
+            velodesk::ConfigManager::Save(app.config);
+            app.gui.Refresh();
+        }
+    };
     guiCbs.onSelectTargetMonitor = [&app](int monitorIndex) {
         if (monitorIndex < 0 || app.monitors.size() <= 1) {
             app.targetMonitorIndex = -1;
@@ -1424,6 +1535,40 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*lp
         } else {
             return;
         }
+        app.gui.Refresh();
+    };
+    guiCbs.onToggleUserPaused = [&app]() {
+        app.config.userPaused = !app.config.userPaused;
+        velodesk::ConfigManager::Save(app.config);
+        UpdateEffectivePlayback(app);
+        app.gui.Refresh();
+    };
+    guiCbs.onToggleMuted = [&app]() {
+        app.config.muted = !app.config.muted;
+        velodesk::ConfigManager::Save(app.config);
+        ApplySlotAudioStates(app);
+        app.gui.Refresh();
+    };
+    guiCbs.onToggleFillModeCrop = [&app]() {
+        app.config.fillModeCrop = !app.config.fillModeCrop;
+        velodesk::ConfigManager::Save(app.config);
+        for (const auto& slot : app.playerSlots) {
+            if (slot && slot->player) {
+                slot->player->SetFillModeCrop(app.config.fillModeCrop);
+            }
+        }
+        app.gui.Refresh();
+    };
+    guiCbs.onSetLanguage = [&app](velodesk::AppLanguage lang) {
+        if (app.config.language != lang) {
+            app.config.language = lang;
+            velodesk::ConfigManager::Save(app.config);
+            app.gui.Refresh();
+        }
+    };
+    guiCbs.onToggleDynamicAccent = [&app]() {
+        app.config.dynamicAccent = !app.config.dynamicAccent;
+        velodesk::ConfigManager::Save(app.config);
         app.gui.Refresh();
     };
     guiCbs.onToggleInstantBootService = [&app]() { ToggleInstantBootService(app); };
@@ -1521,6 +1666,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*lp
     };
 
     app.gui.Initialize(hInstance, std::move(guiCbs));
+    StartLegacyMetadataBackfill(app);
     if (!isAutostart) {
         OpenControlGui(app);
     }
