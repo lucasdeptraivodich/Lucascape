@@ -285,31 +285,40 @@ private:
     size_t pos_ = 0;
 };
 
-struct ModeMapping {
-    MultiMonitorMode mode;
+template <typename EnumT>
+struct EnumNamePair {
+    EnumT value;
     std::string_view name;
 };
 
-constexpr ModeMapping kMonitorModes[] = {
+template <typename EnumT, size_t N>
+[[nodiscard]] constexpr std::string_view EnumToString(
+    const EnumNamePair<EnumT> (&table)[N],
+    EnumT value,
+    std::string_view fallback) noexcept {
+
+    for (const auto& entry : table) {
+        if (entry.value == value) return entry.name;
+    }
+    return fallback;
+}
+
+template <typename EnumT, size_t N>
+[[nodiscard]] constexpr EnumT ParseEnum(
+    const EnumNamePair<EnumT> (&table)[N],
+    std::string_view text,
+    EnumT fallback) noexcept {
+
+    for (const auto& entry : table) {
+        if (entry.name == text) return entry.value;
+    }
+    return fallback;
+}
+
+constexpr EnumNamePair<MultiMonitorMode> kMonitorModes[] = {
     {MultiMonitorMode::SyncAll, "sync"},
-    {MultiMonitorMode::Span, "span"},
     {MultiMonitorMode::PerMonitor, "per_monitor"},
-    {MultiMonitorMode::PrimaryOnly, "primary"},
 };
-
-[[nodiscard]] std::string_view MultiMonitorModeToString(MultiMonitorMode mode) noexcept {
-    for (const auto& m : kMonitorModes) {
-        if (m.mode == mode) return m.name;
-    }
-    return "sync";
-}
-
-[[nodiscard]] MultiMonitorMode ParseMultiMonitorMode(std::string_view value) noexcept {
-    for (const auto& m : kMonitorModes) {
-        if (m.name == value) return m.mode;
-    }
-    return MultiMonitorMode::SyncAll;
-}
 
 [[nodiscard]] std::string_view FullscreenScopeToString(FullscreenPauseScope scope) noexcept {
     return scope == FullscreenPauseScope::AllMonitors ? "all" : "per_monitor";
@@ -319,30 +328,11 @@ constexpr ModeMapping kMonitorModes[] = {
     return value == "all" ? FullscreenPauseScope::AllMonitors : FullscreenPauseScope::PerMonitor;
 }
 
-struct PerfProfileMapping {
-    PerformanceProfile profile;
-    std::string_view name;
-};
-
-constexpr PerfProfileMapping kPerfProfiles[] = {
-    {PerformanceProfile::Auto, "auto"},
-    {PerformanceProfile::Eco, "eco"},
-    {PerformanceProfile::Balanced, "balanced"},
-    {PerformanceProfile::Quality, "quality"},
-};
-
-[[nodiscard]] std::string_view PerformanceProfileToString(PerformanceProfile profile) noexcept {
-    for (const auto& p : kPerfProfiles) {
-        if (p.profile == profile) return p.name;
-    }
-    return "auto";
-}
-
-[[nodiscard]] PerformanceProfile ParsePerformanceProfile(std::string_view value) noexcept {
-    for (const auto& p : kPerfProfiles) {
-        if (p.name == value) return p.profile;
-    }
-    return PerformanceProfile::Auto;
+[[nodiscard]] bool ParseWideField(JsonCursor& cur, std::wstring& out) {
+    std::string v;
+    if (!cur.ParseString(v)) return false;
+    out = Utf8ToWide(v);
+    return true;
 }
 
 [[nodiscard]] bool ParseMonitorBinding(JsonCursor& cur, MonitorWallpaperBinding& binding) {
@@ -354,23 +344,13 @@ constexpr PerfProfileMapping kPerfProfiles[] = {
         if (!cur.ParseString(key) || !cur.Consume(':')) return false;
 
         if (key == "monitorKey") {
-            std::string v;
-            if (!cur.ParseString(v)) return false;
-            binding.monitorKey = Utf8ToWide(v);
+            if (!ParseWideField(cur, binding.monitorKey)) return false;
         } else if (key == "wallpaperId") {
-            std::string v;
-            if (!cur.ParseString(v)) return false;
-            binding.wallpaperId = Utf8ToWide(v);
+            if (!ParseWideField(cur, binding.wallpaperId)) return false;
         } else if (key == "videoPath") {
-            std::string v;
-            if (!cur.ParseString(v)) return false;
-            binding.videoPath = Utf8ToWide(v);
+            if (!ParseWideField(cur, binding.videoPath)) return false;
         } else if (key == "thumbPath") {
-            std::string v;
-            if (!cur.ParseString(v)) return false;
-            binding.thumbPath = Utf8ToWide(v);
-        } else if (key == "disabled") {
-            if (!cur.ParseBool(binding.disabled)) return false;
+            if (!ParseWideField(cur, binding.thumbPath)) return false;
         } else {
             if (!cur.SkipValue()) return false;
         }
@@ -389,25 +369,15 @@ constexpr PerfProfileMapping kPerfProfiles[] = {
         if (!cur.ParseString(key) || !cur.Consume(':')) return false;
 
         if (key == "id") {
-            std::string v;
-            if (!cur.ParseString(v)) return false;
-            item.id = Utf8ToWide(v);
+            if (!ParseWideField(cur, item.id)) return false;
         } else if (key == "name") {
-            std::string v;
-            if (!cur.ParseString(v)) return false;
-            item.name = Utf8ToWide(v);
+            if (!ParseWideField(cur, item.name)) return false;
         } else if (key == "videoPath") {
-            std::string v;
-            if (!cur.ParseString(v)) return false;
-            item.videoPath = Utf8ToWide(v);
+            if (!ParseWideField(cur, item.videoPath)) return false;
         } else if (key == "stillImagePath") {
-            std::string v;
-            if (!cur.ParseString(v)) return false;
-            item.stillImagePath = Utf8ToWide(v);
+            if (!ParseWideField(cur, item.stillImagePath)) return false;
         } else if (key == "thumbPath") {
-            std::string v;
-            if (!cur.ParseString(v)) return false;
-            item.thumbPath = Utf8ToWide(v);
+            if (!ParseWideField(cur, item.thumbPath)) return false;
         } else if (key == "isLivePhoto") {
             if (!cur.ParseBool(item.isLivePhoto)) return false;
         } else {
@@ -442,21 +412,13 @@ constexpr PerfProfileMapping kPerfProfiles[] = {
         }
 
         if (key == "activeId") {
-            std::string v;
-            if (!cur.ParseString(v)) return false;
-            cfg.activeId = Utf8ToWide(v);
+            if (!ParseWideField(cur, cfg.activeId)) return false;
         } else if (key == "activeVideoPath" || key == "active_video_path") {
-            std::string v;
-            if (!cur.ParseString(v)) return false;
-            cfg.activeVideoPath = Utf8ToWide(v);
+            if (!ParseWideField(cur, cfg.activeVideoPath)) return false;
         } else if (key == "activeThumbPath") {
-            std::string v;
-            if (!cur.ParseString(v)) return false;
-            cfg.activeThumbPath = Utf8ToWide(v);
+            if (!ParseWideField(cur, cfg.activeThumbPath)) return false;
         } else if (key == "syncedLockWallpaperId") {
-            std::string v;
-            if (!cur.ParseString(v)) return false;
-            cfg.syncedLockWallpaperId = Utf8ToWide(v);
+            if (!ParseWideField(cur, cfg.syncedLockWallpaperId)) return false;
         } else if (key == "cacheFormatVersion") {
             double v = 0.0;
             if (!cur.ParseDouble(v)) return false;
@@ -487,11 +449,7 @@ constexpr PerfProfileMapping kPerfProfiles[] = {
         } else if (key == "multiMonitorMode") {
             std::string v;
             if (!cur.ParseString(v)) return false;
-            cfg.multiMonitorMode = ParseMultiMonitorMode(v);
-        } else if (key == "performanceProfile") {
-            std::string v;
-            if (!cur.ParseString(v)) return false;
-            cfg.performanceProfile = ParsePerformanceProfile(v);
+            cfg.multiMonitorMode = ParseEnum(kMonitorModes, v, MultiMonitorMode::SyncAll);
         } else if (key == "monitorBindings") {
             if (!cur.Consume('[')) return false;
             cfg.monitorBindings.clear();
@@ -514,7 +472,7 @@ constexpr PerfProfileMapping kPerfProfiles[] = {
                 for (;;) {
                     WallpaperItem item;
                     if (!ParseWallpaperItem(cur, item)) return false;
-                    if (!item.videoPath.empty()) {
+                    if (!item.PrimarySourcePath().empty()) {
                         cfg.library.push_back(std::move(item));
                     }
                     if (cur.Consume(',')) continue;
@@ -550,7 +508,7 @@ std::filesystem::path ConfigManager::GetDataDir() {
             localAppData = GetExecutableDir();
         }
     }
-    return localAppData / L"VeloDesk";
+    return localAppData / L"LucasWallpaper";
 }
 
 std::filesystem::path ConfigManager::GetLibraryDir() {
@@ -617,24 +575,7 @@ std::wstring ConfigManager::MakeWallpaperId(const std::wstring& videoPath) {
     return oss.str();
 }
 
-bool ConfigManager::Load(AppConfig& outConfig, std::wstring* outError) {
-    outConfig = AppConfig{};
-
-    std::error_code ec;
-    std::filesystem::create_directories(GetLibraryDir(), ec);
-
-    const std::filesystem::path cfgPath = GetConfigPath();
-    std::string bytes;
-    if (!ReadAllBytes(cfgPath, bytes)) {
-        return false;
-    }
-    return ParseConfigJson(bytes, outConfig, outError);
-}
-
-bool ConfigManager::Save(const AppConfig& config, std::wstring* outError) {
-    std::error_code ec;
-    std::filesystem::create_directories(GetLibraryDir(), ec);
-
+std::string ConfigManager::Serialize(const AppConfig& config) {
     std::ostringstream oss;
     oss << std::fixed << std::setprecision(2);
     oss << "{\n"
@@ -653,8 +594,7 @@ bool ConfigManager::Save(const AppConfig& config, std::wstring* outError) {
         << "  \"pauseOnBattery\": " << (config.pauseOnBattery ? "true" : "false") << ",\n"
         << "  \"pauseOnLock\": " << (config.pauseOnLock ? "true" : "false") << ",\n"
         << "  \"syncLockScreen\": " << (config.syncLockScreen ? "true" : "false") << ",\n"
-        << "  \"multiMonitorMode\": \"" << MultiMonitorModeToString(config.multiMonitorMode) << "\",\n"
-        << "  \"performanceProfile\": \"" << PerformanceProfileToString(config.performanceProfile) << "\",\n"
+        << "  \"multiMonitorMode\": \"" << EnumToString(kMonitorModes, config.multiMonitorMode, "sync") << "\",\n"
         << "  \"monitorBindings\": [\n";
 
     for (size_t i = 0; i < config.monitorBindings.size(); ++i) {
@@ -663,8 +603,7 @@ bool ConfigManager::Save(const AppConfig& config, std::wstring* outError) {
             << "      \"monitorKey\": \"" << EscapeJson(WideToUtf8(b.monitorKey)) << "\",\n"
             << "      \"wallpaperId\": \"" << EscapeJson(WideToUtf8(b.wallpaperId)) << "\",\n"
             << "      \"videoPath\": \"" << EscapeJson(WideToUtf8(b.videoPath)) << "\",\n"
-            << "      \"thumbPath\": \"" << EscapeJson(WideToUtf8(b.thumbPath)) << "\",\n"
-            << "      \"disabled\": " << (b.disabled ? "true" : "false") << "\n"
+            << "      \"thumbPath\": \"" << EscapeJson(WideToUtf8(b.thumbPath)) << "\"\n"
             << "    }" << (i + 1 < config.monitorBindings.size() ? "," : "") << "\n";
     }
 
@@ -684,7 +623,117 @@ bool ConfigManager::Save(const AppConfig& config, std::wstring* outError) {
     }
 
     oss << "  ]\n}\n";
-    return WriteAllBytesAtomic(GetConfigPath(), oss.str(), outError);
+    return oss.str();
+}
+
+bool ConfigManager::Deserialize(std::string_view jsonText, AppConfig& outConfig, std::wstring* outError) {
+    outConfig = AppConfig{};
+    return ParseConfigJson(jsonText, outConfig, outError);
+}
+
+bool ConfigManager::MigrateLegacyDataDirPaths(
+    AppConfig& config,
+    const std::wstring& legacyDir,
+    const std::wstring& newDir) {
+    if (legacyDir.empty() || newDir.empty()) {
+        return false;
+    }
+
+    auto trimTrailingSeps = [](std::wstring s) {
+        while (!s.empty() && (s.back() == L'\\' || s.back() == L'/')) {
+            s.pop_back();
+        }
+        return s;
+    };
+    const std::wstring legacyPrefix = trimTrailingSeps(legacyDir);
+    const std::wstring newPrefix = trimTrailingSeps(newDir);
+    if (legacyPrefix.empty() || newPrefix.empty() ||
+        ::_wcsicmp(legacyPrefix.c_str(), newPrefix.c_str()) == 0) {
+        return false;
+    }
+
+    bool changed = false;
+    auto rewriteField = [&](std::wstring& path) {
+        if (path.size() < legacyPrefix.size()) {
+            return;
+        }
+        for (size_t i = 0; i < legacyPrefix.size(); ++i) {
+            const wchar_t a = path[i];
+            const wchar_t b = legacyPrefix[i];
+            const bool aIsSep = (a == L'\\' || a == L'/');
+            const bool bIsSep = (b == L'\\' || b == L'/');
+            if (aIsSep && bIsSep) {
+                continue;
+            }
+            if (std::towlower(a) != std::towlower(b)) {
+                return;
+            }
+        }
+        if (path.size() > legacyPrefix.size()) {
+            const wchar_t next = path[legacyPrefix.size()];
+            if (next != L'\\' && next != L'/') {
+                return;
+            }
+        }
+        path = newPrefix + path.substr(legacyPrefix.size());
+        changed = true;
+    };
+
+    rewriteField(config.activeVideoPath);
+    rewriteField(config.activeThumbPath);
+    for (WallpaperItem& item : config.library) {
+        rewriteField(item.videoPath);
+        rewriteField(item.stillImagePath);
+        rewriteField(item.thumbPath);
+    }
+    for (MonitorWallpaperBinding& binding : config.monitorBindings) {
+        rewriteField(binding.videoPath);
+        rewriteField(binding.thumbPath);
+    }
+    return changed;
+}
+
+bool ConfigManager::Load(AppConfig& outConfig, std::wstring* outError) {
+    outConfig = AppConfig{};
+
+    std::error_code ec;
+    const std::filesystem::path dataDir = GetDataDir();
+    const std::filesystem::path cfgPath = GetConfigPath();
+    const std::filesystem::path legacyDir = dataDir.parent_path() / L"VeloDesk";
+    const std::filesystem::path legacyCfgPath = legacyDir / L"config.json";
+
+    bool migratedFromLegacy = false;
+    if (!std::filesystem::exists(cfgPath, ec) && std::filesystem::exists(legacyCfgPath, ec)) {
+        // Non-destructive first-run copy preserves cached thumbnails & defragmented media.
+        std::filesystem::create_directories(dataDir, ec);
+        std::filesystem::copy(
+            legacyDir,
+            dataDir,
+            std::filesystem::copy_options::recursive | std::filesystem::copy_options::skip_existing,
+            ec);
+        migratedFromLegacy = std::filesystem::exists(cfgPath, ec);
+    }
+
+    std::filesystem::create_directories(GetLibraryDir(), ec);
+
+    std::string bytes;
+    if (!ReadAllBytes(cfgPath, bytes)) {
+        return false;
+    }
+    if (!Deserialize(bytes, outConfig, outError)) {
+        return false;
+    }
+    if (migratedFromLegacy &&
+        MigrateLegacyDataDirPaths(outConfig, legacyDir.wstring(), dataDir.wstring())) {
+        static_cast<void>(WriteAllBytesAtomic(cfgPath, Serialize(outConfig), nullptr));
+    }
+    return true;
+}
+
+bool ConfigManager::Save(const AppConfig& config, std::wstring* outError) {
+    std::error_code ec;
+    std::filesystem::create_directories(GetLibraryDir(), ec);
+    return WriteAllBytesAtomic(GetConfigPath(), Serialize(config), outError);
 }
 
 }  // namespace velodesk

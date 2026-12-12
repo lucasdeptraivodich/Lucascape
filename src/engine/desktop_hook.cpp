@@ -15,17 +15,6 @@ struct DefViewSearch {
     HWND defView = nullptr;
 };
 
-[[nodiscard]] bool RectEquals(const RECT& a, const RECT& b) noexcept {
-    return a.left == b.left && a.top == b.top && a.right == b.right && a.bottom == b.bottom;
-}
-
-[[nodiscard]] bool IsWindowClass(HWND hwnd, const wchar_t* clsName) noexcept {
-    if (!hwnd) return false;
-    wchar_t buf[128]{};
-    const int len = ::GetClassNameW(hwnd, buf, ARRAYSIZE(buf));
-    return len > 0 && ::_wcsicmp(buf, clsName) == 0;
-}
-
 BOOL CALLBACK EnumDefViewProc(HWND hwnd, LPARAM lParam) noexcept {
     auto* search = reinterpret_cast<DefViewSearch*>(lParam);
     HWND def = ::FindWindowExW(hwnd, nullptr, L"SHELLDLL_DefView", nullptr);
@@ -246,7 +235,7 @@ void ApplyAttachmentAndGeometry(DesktopSurfaceInfo& info) noexcept {
     HWND hwnd = ::CreateWindowExW(
         WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT,
         kRenderWindowClass,
-        L"VeloDesk Render Surface",
+        L"Lucas Wallpaper Render Surface",
         WS_POPUP,
         mon.monitorRect.left,
         mon.monitorRect.top,
@@ -348,7 +337,7 @@ bool DesktopHook::HasMonitorLayoutChangedFast(const std::vector<MonitorDescripto
     });
 
     for (size_t i = 0; i < live.size(); ++i) {
-        if (!RectEquals(live[i].rc, current[i].monitorRect) || live[i].primary != current[i].isPrimary) {
+        if (::EqualRect(&live[i].rc, &current[i].monitorRect) == FALSE || live[i].primary != current[i].isPrimary) {
             return true;
         }
     }
@@ -359,20 +348,6 @@ RECT DesktopHook::ComputePrimaryMonitorRect() noexcept {
     const int w = ::GetSystemMetrics(SM_CXSCREEN);
     const int h = ::GetSystemMetrics(SM_CYSCREEN);
     return RECT{0, 0, w > 0 ? w : 1920, h > 0 ? h : 1080};
-}
-
-RECT DesktopHook::ComputeVirtualBounds(const std::vector<MonitorDescriptor>& monitors) noexcept {
-    if (monitors.empty()) {
-        return ComputePrimaryMonitorRect();
-    }
-    RECT bounds = monitors[0].monitorRect;
-    for (size_t i = 1; i < monitors.size(); ++i) {
-        bounds.left = std::min(bounds.left, monitors[i].monitorRect.left);
-        bounds.top = std::min(bounds.top, monitors[i].monitorRect.top);
-        bounds.right = std::max(bounds.right, monitors[i].monitorRect.right);
-        bounds.bottom = std::max(bounds.bottom, monitors[i].monitorRect.bottom);
-    }
-    return bounds;
 }
 
 bool DesktopHook::SyncRenderWindows(
@@ -405,7 +380,7 @@ bool DesktopHook::SyncRenderWindows(
             DesktopSurfaceInfo existing = std::move(surfaces[matchIdx]);
             existing.deviceName = mon.deviceName;
             existing.isPrimary = mon.isPrimary;
-            if (!RectEquals(existing.screenRect, mon.monitorRect)) {
+            if (::EqualRect(&existing.screenRect, &mon.monitorRect) == FALSE) {
                 existing.screenRect = mon.monitorRect;
                 outChanged = true;
             }
@@ -500,7 +475,7 @@ bool DesktopHook::EnsureAllAttachedAndSized(
             return false;
         }
 
-        if (!RectEquals(info.screenRect, monIt->monitorRect)) {
+        if (::EqualRect(&info.screenRect, &monIt->monitorRect) == FALSE) {
             info.screenRect = monIt->monitorRect;
             outGeometryOrSetChanged = true;
             needReposition = true;
@@ -508,7 +483,7 @@ bool DesktopHook::EnsureAllAttachedAndSized(
 
         RECT actualScreenRect{};
         if (::GetWindowRect(info.wallpaperHwnd, &actualScreenRect) &&
-            !RectEquals(actualScreenRect, info.screenRect)) {
+            ::EqualRect(&actualScreenRect, &info.screenRect) == FALSE) {
             needReposition = true;
             if ((actualScreenRect.right - actualScreenRect.left) != (info.screenRect.right - info.screenRect.left) ||
                 (actualScreenRect.bottom - actualScreenRect.top) != (info.screenRect.bottom - info.screenRect.top)) {
@@ -571,15 +546,23 @@ namespace {
         return false;
     }
 
-    if (IsWindowClass(hwnd, L"Progman") ||
-        IsWindowClass(hwnd, L"WorkerW") ||
-        IsWindowClass(hwnd, L"Shell_TrayWnd") ||
-        IsWindowClass(hwnd, L"Shell_SecondaryTrayWnd") ||
-        IsWindowClass(hwnd, L"NotifyIconOverflowWindow") ||
-        IsWindowClass(hwnd, L"TaskListThumbnailWnd") ||
-        IsWindowClass(hwnd, L"Windows.UI.Core.CoreWindow") ||
-        IsWindowClass(hwnd, L"ForegroundStaging")) {
-        return false;
+    wchar_t cls[128]{};
+    if (::GetClassNameW(hwnd, cls, ARRAYSIZE(cls)) > 0) {
+        static constexpr const wchar_t* kShellClasses[] = {
+            L"Progman",
+            L"WorkerW",
+            L"Shell_TrayWnd",
+            L"Shell_SecondaryTrayWnd",
+            L"NotifyIconOverflowWindow",
+            L"TaskListThumbnailWnd",
+            L"Windows.UI.Core.CoreWindow",
+            L"ForegroundStaging"
+        };
+        for (const wchar_t* skip : kShellClasses) {
+            if (::_wcsicmp(cls, skip) == 0) {
+                return false;
+            }
+        }
     }
     return true;
 }
@@ -630,7 +613,7 @@ FullscreenEvaluation DesktopHook::EvaluateFullscreen(
              w != nullptr && checkedWindows < 64 && eval.occludedMonitorKeys.size() < surfaces.size();
              w = ::GetWindow(w, GW_HWNDNEXT)) {
             ++checkedWindows;
-            if (!IsNonDesktopTopAppWindow(w, surfaces, selfPid) || !::IsZoomed(w)) {
+            if (!::IsZoomed(w) || !IsNonDesktopTopAppWindow(w, surfaces, selfPid)) {
                 continue;
             }
             const LONG_PTR exStyle = ::GetWindowLongPtrW(w, GWL_EXSTYLE);
@@ -661,7 +644,7 @@ FullscreenEvaluation DesktopHook::EvaluateFullscreen(
                 wRect.right >= mi.rcWork.right - 8 &&
                 wRect.bottom >= mi.rcWork.bottom - 8) {
                 for (const auto& s : surfaces) {
-                    if (RectEquals(s.screenRect, mi.rcMonitor)) {
+                    if (::EqualRect(&s.screenRect, &mi.rcMonitor) != FALSE) {
                         eval.occludedMonitorKeys.insert(s.monitorKey);
                         eval.anyMonitorFullscreen = true;
                     }

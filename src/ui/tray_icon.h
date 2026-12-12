@@ -30,9 +30,7 @@ public:
 
     bool Create(HWND ownerHwnd, HINSTANCE hInstance, TrayCallbacks callbacks);
     bool EnsureCreated(bool forceReadd = false);
-    [[nodiscard]] bool IsCreated() const noexcept { return created_; }
     void Destroy();
-    void UpdateTooltip(const wchar_t* text);
     void HandleMessage(WPARAM wParam, LPARAM lParam);
 
 private:

@@ -1,27 +1,27 @@
 cmake_minimum_required(VERSION 3.20)
 
-project(VeloDesk
+project(LucasWallpaper
     VERSION 1.0.0
     DESCRIPTION "Zero-latency Windows 10/11 single-binary live wallpaper engine, service, and Direct2D GUI"
     LANGUAGES CXX RC
 )
 
 if(NOT WIN32)
-    message(FATAL_ERROR "VeloDesk targets Windows 10/11 exclusively.")
+    message(FATAL_ERROR "Lucas Wallpaper targets Windows 10/11 exclusively.")
 endif()
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
-# Static MSVC CRT linking (/MT in Release, /MTd in Debug) so dist/VeloDesk.exe runs standalone with zero external DLLs
+# Static MSVC CRT linking (/MT in Release, /MTd in Debug) so dist/LucasWallpaper.exe runs standalone with zero external DLLs
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 
-# Output Release executable directly to dist/VeloDesk.exe
+# Output Release executable directly to dist/LucasWallpaper.exe
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/bin")
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY_RELEASE "${CMAKE_CURRENT_SOURCE_DIR}/dist")
 
-set(VELODESK_COMPILE_DEFS
+set(LUCAS_WALLPAPER_COMPILE_DEFS
     UNICODE
     _UNICODE
     NOMINMAX
@@ -32,9 +32,9 @@ set(VELODESK_COMPILE_DEFS
 )
 
 # ------------------------------------------------------------------------------
-# VeloDesk.exe - Unified Single-Binary (Service + Pre-Warming Engine + Direct2D GUI)
+# LucasWallpaper.exe - Unified Single-Binary (Service + Pre-Warming Engine + Direct2D GUI)
 # ------------------------------------------------------------------------------
-add_executable(VeloDesk WIN32
+add_executable(LucasWallpaper WIN32
     src/main.cpp
     src/app.rc
     src/resource.h
@@ -58,13 +58,13 @@ add_executable(VeloDesk WIN32
     src/ui/tray_icon.cpp
 )
 
-target_include_directories(VeloDesk PRIVATE
+target_include_directories(LucasWallpaper PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/src"
 )
 
-target_compile_definitions(VeloDesk PRIVATE ${VELODESK_COMPILE_DEFS})
+target_compile_definitions(LucasWallpaper PRIVATE ${LUCAS_WALLPAPER_COMPILE_DEFS})
 
-target_link_libraries(VeloDesk PRIVATE
+target_link_libraries(LucasWallpaper PRIVATE
     d3d11.lib
     dxgi.lib
     d2d1.lib
@@ -88,14 +88,14 @@ target_link_libraries(VeloDesk PRIVATE
 )
 
 if(MSVC)
-    target_compile_options(VeloDesk PRIVATE
+    target_compile_options(LucasWallpaper PRIVATE
         /W4
         /permissive-
         /Zc:__cplusplus
         /utf-8
         $<$<CONFIG:Release>:/O2 /Oi /GL /Gy>
     )
-    target_link_options(VeloDesk PRIVATE
+    target_link_options(LucasWallpaper PRIVATE
         $<$<CONFIG:Release>:/LTCG /OPT:REF /OPT:ICF>
     )
 endif()

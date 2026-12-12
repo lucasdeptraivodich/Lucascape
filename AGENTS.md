@@ -1,0 +1,5 @@
+# Lucas Wallpaper Workspace Rules
+
+- **UI Consistency:** Keep all GUI (`src/ui/gui_window.cpp`) and System Tray (`src/ui/tray_icon.cpp`) copy 100% Vietnamese, preserve the Cyber Violet Aurora theme, and keep Direct2D lazy-load / full resource release on `Hide()`.
+- **Release Build Lock (`LNK1104`):** `dist/LucasWallpaper.exe` is locked whenever either the tray process (`LucasWallpaper.exe`) or the Session 0 Windows service (`LucasWallpaperSvc`) is running. Never terminate user processes or services unprompted; build `--config RelWithDebInfo` (`build/bin/RelWithDebInfo/LucasWallpaper.exe`) to verify compile/link/tests while active, and ask the user to exit/stop `LucasWallpaperSvc` before overwriting `dist/LucasWallpaper.exe`.
+- **Safe Testing:** Never invoke `ConfigManager::Load()`/`Save()` in tests because `SHGetKnownFolderPath(FOLDERID_LocalAppData)` targets the live user `%LocalAppData%\LucasWallpaper\config.json`. Test serialization in memory via `ConfigManager::Serialize()` / `Deserialize()`.

@@ -2,9 +2,23 @@
 
 #include <windows.h>
 
+#include <cstdint>
 #include <string>
+#include <vector>
 
 namespace velodesk {
+
+/**
+ * @brief Decodes a still image (.jpg/.png/.bmp/.webp/.heic/...) using WIC with EXIF rotation
+ *        and optional proportional downscaling into tightly packed top-down 32bpp BGRA pixels.
+ */
+[[nodiscard]] bool DecodeStillImageBgra(
+    const std::wstring& stillImagePath,
+    UINT maxWidth,
+    UINT& outWidth,
+    UINT& outHeight,
+    std::vector<uint8_t>& outPixels,
+    std::wstring* outError = nullptr);
 
 /**
  * @brief Extracts frame 00:00.000 of videoPath using IMFSourceReader and encodes it as JPEG via WIC.

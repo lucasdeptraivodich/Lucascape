@@ -103,6 +103,12 @@ public:
         return true;
     }
 
+    void Flush() const noexcept {
+        if (handle_ != INVALID_HANDLE_VALUE) {
+            ::FlushFileBuffers(handle_);
+        }
+    }
+
     void Close() noexcept {
         if (handle_ != INVALID_HANDLE_VALUE) {
             ::CloseHandle(handle_);
@@ -247,9 +253,17 @@ public:
         return start;
     }
 
+    void PatchU32(size_t offset, uint32_t v) noexcept {
+        WriteBE32(buf_.data() + offset, v);
+    }
+
+    void PatchU64(size_t offset, uint64_t v) noexcept {
+        WriteBE64(buf_.data() + offset, v);
+    }
+
     void EndBox(size_t startOffset) noexcept {
         const uint32_t sz = static_cast<uint32_t>(buf_.size() - startOffset);
-        WriteBE32(buf_.data() + startOffset, sz);
+        PatchU32(startOffset, sz);
     }
 
     [[nodiscard]] const std::vector<uint8_t>& data() const noexcept { return buf_; }
@@ -284,6 +298,7 @@ struct TrackInfo {
     uint32_t trackId = 0;
     uint32_t mdhdTimescale = 1;
     uint32_t handlerType = 0;
+    uint32_t defaultSampleDescIdx = 1;
 
     std::vector<uint8_t> tkhdBox;
     std::vector<uint8_t> mdhdBox;
@@ -302,36 +317,19 @@ struct MvhdInfo {
     std::vector<uint8_t> rawBox;
 };
 
-void PatchMvhdDuration(std::vector<uint8_t>& mvhdBox, uint64_t duration) noexcept {
-    if (mvhdBox.size() < 32) return;
-    const uint8_t version = mvhdBox[8];
-    if (version == 0 && mvhdBox.size() >= 28) {
-        const uint32_t d32 = static_cast<uint32_t>(std::min<uint64_t>(duration, std::numeric_limits<uint32_t>::max()));
-        WriteBE32(mvhdBox.data() + 24, d32);
-    } else if (version == 1 && mvhdBox.size() >= 40) {
-        WriteBE64(mvhdBox.data() + 32, duration);
-    }
-}
+void PatchFullBoxDuration(
+    std::vector<uint8_t>& box,
+    size_t v0Offset,
+    size_t v1Offset,
+    uint64_t duration) noexcept {
 
-void PatchTkhdDuration(std::vector<uint8_t>& tkhdBox, uint64_t duration) noexcept {
-    if (tkhdBox.size() < 36) return;
-    const uint8_t version = tkhdBox[8];
-    if (version == 0 && tkhdBox.size() >= 32) {
+    if (box.size() < 12) return;
+    const uint8_t version = box[8];
+    if (version == 0 && box.size() >= v0Offset + 4) {
         const uint32_t d32 = static_cast<uint32_t>(std::min<uint64_t>(duration, std::numeric_limits<uint32_t>::max()));
-        WriteBE32(tkhdBox.data() + 28, d32);
-    } else if (version == 1 && tkhdBox.size() >= 44) {
-        WriteBE64(tkhdBox.data() + 36, duration);
-    }
-}
-
-void PatchMdhdDuration(std::vector<uint8_t>& mdhdBox, uint64_t duration) noexcept {
-    if (mdhdBox.size() < 32) return;
-    const uint8_t version = mdhdBox[8];
-    if (version == 0 && mdhdBox.size() >= 28) {
-        const uint32_t d32 = static_cast<uint32_t>(std::min<uint64_t>(duration, std::numeric_limits<uint32_t>::max()));
-        WriteBE32(mdhdBox.data() + 24, d32);
-    } else if (version == 1 && mdhdBox.size() >= 40) {
-        WriteBE64(mdhdBox.data() + 32, duration);
+        WriteBE32(box.data() + v0Offset, d32);
+    } else if (version == 1 && box.size() >= v1Offset + 8) {
+        WriteBE64(box.data() + v1Offset, duration);
     }
 }
 
@@ -522,7 +520,16 @@ void PatchMdhdDuration(std::vector<uint8_t>& mdhdBox, uint64_t duration) noexcep
 
                     if (flags & 0x000002u) {
                         if (off + 4 > pLen) return false;
-                        off += 4;  // default_sample_description_index
+                        const uint32_t descIdx = ReadBE32(p + off);
+                        if (trackIdx >= 0 && descIdx != 0) {
+                            tracks[static_cast<size_t>(trackIdx)].defaultSampleDescIdx = descIdx;
+                        }
+                        off += 4;
+                    } else if (trackIdx >= 0) {
+                        auto it = trexMap.find(trackId);
+                        if (it != trexMap.end() && it->second.defaultSampleDescIdx != 0) {
+                            tracks[static_cast<size_t>(trackIdx)].defaultSampleDescIdx = it->second.defaultSampleDescIdx;
+                        }
                     }
                     if (flags & 0x000008u) {
                         if (off + 4 > pLen) return false;
@@ -598,8 +605,8 @@ void PatchMdhdDuration(std::vector<uint8_t>& mdhdBox, uint64_t duration) noexcep
                         }
                         if (flags & 0x000800u) {
                             if (off + 4 > pLen) return false;
-                            const uint32_t rawCto = ReadBE32(p + off);
-                            cto = (version == 0) ? static_cast<int32_t>(rawCto) : static_cast<int32_t>(rawCto);
+                            static_cast<void>(version);
+                            cto = static_cast<int32_t>(ReadBE32(p + off));
                             off += 4;
                         }
 
@@ -633,19 +640,12 @@ void PatchMdhdDuration(std::vector<uint8_t>& mdhdBox, uint64_t duration) noexcep
 
 void BuildStandardMoov(
     const MvhdInfo& mvhd,
-    std::vector<TrackInfo>& tracks,
-    const std::vector<std::pair<size_t, ChunkRun>>& globalChunks,
+    const std::vector<TrackInfo>& tracks,
     bool useCo64,
-    uint64_t mdatPayloadStartOffset,
-    BoxWriter& outMoov) {
+    BoxWriter& outMoov,
+    std::vector<size_t>& outChunkOffsetTablePos) {
 
-    // Precompute exact destination offset of each chunk inside mdat.
-    std::vector<std::vector<uint64_t>> trackChunkOffsets(tracks.size());
-    uint64_t cursor = mdatPayloadStartOffset;
-    for (const auto& [trackIdx, chunk] : globalChunks) {
-        trackChunkOffsets[trackIdx].push_back(cursor);
-        cursor += chunk.totalBytes;
-    }
+    outChunkOffsetTablePos.assign(tracks.size(), 0);
 
     uint64_t maxScaledDuration = 0;
     for (const auto& tr : tracks) {
@@ -656,7 +656,7 @@ void BuildStandardMoov(
     const size_t moovBox = outMoov.BeginBox(FourCC("moov"));
 
     std::vector<uint8_t> patchedMvhd = mvhd.rawBox;
-    PatchMvhdDuration(patchedMvhd, maxScaledDuration);
+    PatchFullBoxDuration(patchedMvhd, 24, 32, maxScaledDuration);
     outMoov.WriteBytes(patchedMvhd.data(), patchedMvhd.size());
 
     for (size_t ti = 0; ti < tracks.size(); ++ti) {
@@ -666,13 +666,13 @@ void BuildStandardMoov(
         std::vector<uint8_t> patchedTkhd = tr.tkhdBox;
         const uint64_t scaledTrackDur =
             (tr.totalDuration * mvhd.timescale + (tr.mdhdTimescale / 2)) / tr.mdhdTimescale;
-        PatchTkhdDuration(patchedTkhd, scaledTrackDur);
+        PatchFullBoxDuration(patchedTkhd, 28, 36, scaledTrackDur);
         outMoov.WriteBytes(patchedTkhd.data(), patchedTkhd.size());
 
         const size_t mdiaBox = outMoov.BeginBox(FourCC("mdia"));
 
         std::vector<uint8_t> patchedMdhd = tr.mdhdBox;
-        PatchMdhdDuration(patchedMdhd, tr.totalDuration);
+        PatchFullBoxDuration(patchedMdhd, 24, 32, tr.totalDuration);
         outMoov.WriteBytes(patchedMdhd.data(), patchedMdhd.size());
         outMoov.WriteBytes(tr.hdlrBox.data(), tr.hdlrBox.size());
 
@@ -794,7 +794,7 @@ void BuildStandardMoov(
             for (const auto& [firstChunk, samplesPerChunk] : entries) {
                 outMoov.WriteU32(firstChunk);
                 outMoov.WriteU32(samplesPerChunk);
-                outMoov.WriteU32(1);  // sample_description_index
+                outMoov.WriteU32(tr.defaultSampleDescIdx != 0 ? tr.defaultSampleDescIdx : 1u);
             }
             outMoov.EndBox(stsc);
         }
@@ -817,17 +817,17 @@ void BuildStandardMoov(
             outMoov.EndBox(stsz);
         }
 
-        // stco / co64 (chunk offsets)
+        // stco / co64 (chunk offsets, patched in-place once mdat offset is known)
         {
-            const auto& offsets = trackChunkOffsets[ti];
             const size_t stco = outMoov.BeginBox(useCo64 ? FourCC("co64") : FourCC("stco"));
             outMoov.WriteFullBoxHeader(0, 0);
-            outMoov.WriteU32(static_cast<uint32_t>(offsets.size()));
-            for (uint64_t off : offsets) {
+            outMoov.WriteU32(static_cast<uint32_t>(tr.chunks.size()));
+            outChunkOffsetTablePos[ti] = outMoov.size();
+            for (size_t ci = 0; ci < tr.chunks.size(); ++ci) {
                 if (useCo64) {
-                    outMoov.WriteU64(off);
+                    outMoov.WriteU64(0);
                 } else {
-                    outMoov.WriteU32(static_cast<uint32_t>(off));
+                    outMoov.WriteU32(0);
                 }
             }
             outMoov.EndBox(stco);
@@ -957,20 +957,31 @@ bool DefragmentMp4Lossless(
     const bool use64BitMdat = (totalMdatPayload + 8ULL) > std::numeric_limits<uint32_t>::max();
     const uint64_t mdatHeaderSize = use64BitMdat ? 16ULL : 8ULL;
 
-    // Determine moov size cleanly before computing exact chunk offsets.
-    BoxWriter measureMoov;
-    BuildStandardMoov(mvhd, tracks, globalChunks, false, 0, measureMoov);
-    const uint64_t maxOffset32 = ftypWriter.size() + measureMoov.size() + mdatHeaderSize + totalMdatPayload;
+    // Build moov once and patch chunk offsets in-place (rebuilding only if >4GB requires co64).
+    BoxWriter moovWriter;
+    std::vector<size_t> chunkTableOffsets;
+    BuildStandardMoov(mvhd, tracks, false, moovWriter, chunkTableOffsets);
+    const uint64_t maxOffset32 = ftypWriter.size() + moovWriter.size() + mdatHeaderSize + totalMdatPayload;
     const bool useCo64 = maxOffset32 > std::numeric_limits<uint32_t>::max();
 
     if (useCo64) {
-        measureMoov = BoxWriter{};
-        BuildStandardMoov(mvhd, tracks, globalChunks, true, 0, measureMoov);
+        moovWriter = BoxWriter{};
+        BuildStandardMoov(mvhd, tracks, true, moovWriter, chunkTableOffsets);
     }
 
-    const uint64_t mdatPayloadStart = ftypWriter.size() + measureMoov.size() + mdatHeaderSize;
-    BoxWriter finalMoov;
-    BuildStandardMoov(mvhd, tracks, globalChunks, useCo64, mdatPayloadStart, finalMoov);
+    const uint64_t mdatPayloadStart = ftypWriter.size() + moovWriter.size() + mdatHeaderSize;
+    std::vector<size_t> trackEntryIdx(tracks.size(), 0);
+    uint64_t chunkCursor = mdatPayloadStart;
+    for (const auto& [ti, chunk] : globalChunks) {
+        const size_t entryOff = chunkTableOffsets[ti] + trackEntryIdx[ti] * (useCo64 ? 8u : 4u);
+        if (useCo64) {
+            moovWriter.PatchU64(entryOff, chunkCursor);
+        } else {
+            moovWriter.PatchU32(entryOff, static_cast<uint32_t>(chunkCursor));
+        }
+        ++trackEntryIdx[ti];
+        chunkCursor += chunk.totalBytes;
+    }
 
     const std::filesystem::path outPath(outputMp4Path);
     if (outPath.has_parent_path()) {
@@ -986,7 +997,7 @@ bool DefragmentMp4Lossless(
         }
 
         if (!outFile.WriteExact(ftypWriter.data().data(), ftypWriter.size()) ||
-            !outFile.WriteExact(finalMoov.data().data(), finalMoov.size())) {
+            !outFile.WriteExact(moovWriter.data().data(), moovWriter.size())) {
             if (outError) *outError = L"Failed writing MP4 headers.";
             outFile.Close();
             ::DeleteFileW(tmpPath.c_str());
@@ -1035,6 +1046,7 @@ bool DefragmentMp4Lossless(
                 remaining -= block;
             }
         }
+        outFile.Flush();
     }
 
     if (!::MoveFileExW(tmpPath.c_str(), outPath.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {

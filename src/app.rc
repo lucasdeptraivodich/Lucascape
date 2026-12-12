@@ -1,4 +1,4 @@
 #include <windows.h>
 #include "resource.h"
 
-IDI_APP_ICON ICON "../assets/velodesk.ico"
+IDI_APP_ICON ICON "../assets/lucas_wallpaper.ico"

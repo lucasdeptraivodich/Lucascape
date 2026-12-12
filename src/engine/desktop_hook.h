@@ -59,7 +59,6 @@ public:
     [[nodiscard]] static std::vector<MonitorDescriptor> EnumerateMonitors();
     [[nodiscard]] static bool HasMonitorLayoutChangedFast(const std::vector<MonitorDescriptor>& current) noexcept;
     [[nodiscard]] static RECT ComputePrimaryMonitorRect() noexcept;
-    [[nodiscard]] static RECT ComputeVirtualBounds(const std::vector<MonitorDescriptor>& monitors) noexcept;
 
     [[nodiscard]] bool SyncRenderWindows(
         HINSTANCE hInstance,

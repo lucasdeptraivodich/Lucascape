@@ -70,7 +70,7 @@ bool TrayIcon::EnsureCreated(bool forceReadd) {
     nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
     nid.uCallbackMessage = kCallbackMessage;
     nid.hIcon = trayIconHandle_ ? trayIconHandle_ : ::LoadIconW(nullptr, IDI_APPLICATION);
-    ::wcscpy_s(nid.szTip, L"VeloDesk - H\u00ecnh n\u1ec1n \u0111\u1ed9ng");
+    ::wcscpy_s(nid.szTip, L"Lucas Wallpaper - H\u00ecnh n\u1ec1n \u0111\u1ed9ng");
 
     if (created_) {
         if (::Shell_NotifyIconW(NIM_MODIFY, &nid) != FALSE) {
@@ -107,19 +107,6 @@ void TrayIcon::Destroy() {
     lastShellTrayHwnd_ = nullptr;
 }
 
-void TrayIcon::UpdateTooltip(const wchar_t* text) {
-    if (!created_ || !text) {
-        return;
-    }
-    NOTIFYICONDATAW nid{};
-    nid.cbSize = sizeof(nid);
-    nid.hWnd = ownerHwnd_;
-    nid.uID = kTrayUid;
-    nid.uFlags = NIF_TIP;
-    ::wcsncpy_s(nid.szTip, text, _TRUNCATE);
-    ::Shell_NotifyIconW(NIM_MODIFY, &nid);
-}
-
 void TrayIcon::HandleMessage(WPARAM /*wParam*/, LPARAM lParam) {
     const UINT msg = static_cast<UINT>(LOWORD(lParam));
     if (msg == WM_LBUTTONUP || msg == WM_LBUTTONDBLCLK) {
@@ -141,12 +128,12 @@ void TrayIcon::ShowContextMenu() {
     HMENU menu = ::CreatePopupMenu();
     if (!menu) return;
 
-    ::AppendMenuW(menu, MF_STRING, IDM_OPEN_GUI, L"M\u1edf VeloDesk");
+    ::AppendMenuW(menu, MF_STRING, IDM_OPEN_GUI, L"M\u1edf Lucas Wallpaper");
     ::AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     ::AppendMenuW(menu, MF_STRING, IDM_TOGGLE_PAUSE, paused ? L"Ti\u1ebfp t\u1ee5c ph\u00e1t" : L"T\u1ea1m d\u1eebng");
     ::AppendMenuW(menu, MF_STRING, IDM_TOGGLE_MUTE, muted ? L"B\u1eadt \u00e2m thanh" : L"T\u1eaft ti\u1ebfng");
     ::AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    ::AppendMenuW(menu, MF_STRING, IDM_EXIT_APP, L"Tho\u00e1t VeloDesk");
+    ::AppendMenuW(menu, MF_STRING, IDM_EXIT_APP, L"Tho\u00e1t Lucas Wallpaper");
 
     ::SetMenuDefaultItem(menu, IDM_OPEN_GUI, FALSE);
     ::SetForegroundWindow(ownerHwnd_);

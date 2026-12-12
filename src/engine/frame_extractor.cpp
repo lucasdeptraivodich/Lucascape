@@ -27,7 +27,7 @@ namespace velodesk {
 namespace {
 
 std::atomic<uint64_t> g_wallpaperApplySeq{0};
-std::mutex g_wallpaperApplyMutex;
+auto* const g_wallpaperApplyMutex = new std::mutex();
 
 struct MfScopeGuard final {
     bool ok = false;
@@ -438,11 +438,14 @@ bool ExtractFirstFrameToJpeg(
     return EncodeWicSourceToJpeg(wicFactory.Get(), srcBmp.Get(), outputJpegPath, maxWidth, jpegQuality, outError);
 }
 
-bool ExtractStillImageToJpeg(
+[[nodiscard]] bool DecodeOrientedStillWic(
+    IWICImagingFactory* wicFactory,
     const std::wstring& stillImagePath,
-    const std::wstring& outputJpegPath,
     UINT maxWidth,
-    float jpegQuality,
+    const WICPixelFormatGUID& targetFormat,
+    ComPtr<IWICBitmapSource>& outSource,
+    UINT& outWidth,
+    UINT& outHeight,
     std::wstring* outError) {
 
     if (!std::filesystem::exists(stillImagePath)) {
@@ -450,21 +453,8 @@ bool ExtractStillImageToJpeg(
         return false;
     }
 
-    ComInitializer comInit(COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
-    if (!comInit) {
-        if (outError) *outError = L"CoInitializeEx failed: " + FormatHResult(comInit.result());
-        return false;
-    }
-
-    ComPtr<IWICImagingFactory> wicFactory;
-    HRESULT hr = ::CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&wicFactory));
-    if (FAILED(hr)) {
-        if (outError) *outError = L"CoCreateInstance(CLSID_WICImagingFactory) failed: " + FormatHResult(hr);
-        return false;
-    }
-
     ComPtr<IWICBitmapDecoder> decoder;
-    hr = wicFactory->CreateDecoderFromFilename(
+    HRESULT hr = wicFactory->CreateDecoderFromFilename(
         stillImagePath.c_str(),
         nullptr,
         GENERIC_READ,
@@ -492,12 +482,20 @@ bool ExtractStillImageToJpeg(
         }
     }
 
+    UINT origW = 0;
+    UINT origH = 0;
+    hr = orientedSource->GetSize(&origW, &origH);
+    if (FAILED(hr) || origW == 0 || origH == 0) {
+        if (outError) *outError = L"Invalid WIC source dimensions: " + FormatHResult(hr);
+        return false;
+    }
+
     ComPtr<IWICFormatConverter> converter;
     hr = wicFactory->CreateFormatConverter(&converter);
     if (SUCCEEDED(hr)) {
         hr = converter->Initialize(
             orientedSource.Get(),
-            GUID_WICPixelFormat32bppBGR,
+            targetFormat,
             WICBitmapDitherTypeNone,
             nullptr,
             0.0,
@@ -508,7 +506,92 @@ bool ExtractStillImageToJpeg(
         return false;
     }
 
-    return EncodeWicSourceToJpeg(wicFactory.Get(), converter.Get(), outputJpegPath, maxWidth, jpegQuality, outError);
+    outWidth = origW;
+    outHeight = origH;
+    outSource = converter;
+
+    if (maxWidth > 0 && origW > maxWidth) {
+        const UINT scaledW = maxWidth;
+        const UINT scaledH = std::max(1u, static_cast<UINT>((static_cast<uint64_t>(origH) * scaledW) / origW));
+        ComPtr<IWICBitmapScaler> scaler;
+        if (SUCCEEDED(wicFactory->CreateBitmapScaler(&scaler)) &&
+            SUCCEEDED(scaler->Initialize(converter.Get(), scaledW, scaledH, WICBitmapInterpolationModeFant))) {
+            outWidth = scaledW;
+            outHeight = scaledH;
+            outSource = scaler;
+        }
+    }
+    return true;
+}
+
+bool DecodeStillImageBgra(
+    const std::wstring& stillImagePath,
+    UINT maxWidth,
+    UINT& outWidth,
+    UINT& outHeight,
+    std::vector<uint8_t>& outPixels,
+    std::wstring* outError) {
+
+    ComInitializer comInit(COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    if (!comInit) {
+        if (outError) *outError = L"CoInitializeEx failed: " + FormatHResult(comInit.result());
+        return false;
+    }
+
+    ComPtr<IWICImagingFactory> wicFactory;
+    HRESULT hr = ::CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&wicFactory));
+    if (FAILED(hr)) {
+        if (outError) *outError = L"CoCreateInstance(CLSID_WICImagingFactory) failed: " + FormatHResult(hr);
+        return false;
+    }
+
+    ComPtr<IWICBitmapSource> src;
+    if (!DecodeOrientedStillWic(
+            wicFactory.Get(), stillImagePath, maxWidth, GUID_WICPixelFormat32bppBGRA, src, outWidth, outHeight, outError)) {
+        return false;
+    }
+
+    const UINT stride = outWidth * 4;
+    outPixels.resize(static_cast<size_t>(stride) * outHeight);
+    hr = src->CopyPixels(nullptr, stride, static_cast<UINT>(outPixels.size()), outPixels.data());
+    if (FAILED(hr)) {
+        outPixels.clear();
+        if (outError) *outError = L"CopyPixels failed: " + FormatHResult(hr);
+        return false;
+    }
+    return true;
+}
+
+bool ExtractStillImageToJpeg(
+    const std::wstring& stillImagePath,
+    const std::wstring& outputJpegPath,
+    UINT maxWidth,
+    float jpegQuality,
+    std::wstring* outError) {
+
+    ComInitializer comInit(COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    if (!comInit) {
+        if (outError) *outError = L"CoInitializeEx failed: " + FormatHResult(comInit.result());
+        return false;
+    }
+
+    ComPtr<IWICImagingFactory> wicFactory;
+    HRESULT hr = ::CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&wicFactory));
+    if (FAILED(hr)) {
+        if (outError) *outError = L"CoCreateInstance(CLSID_WICImagingFactory) failed: " + FormatHResult(hr);
+        return false;
+    }
+
+    ComPtr<IWICBitmapSource> src;
+    UINT w = 0;
+    UINT h = 0;
+    if (!DecodeOrientedStillWic(
+            wicFactory.Get(), stillImagePath, maxWidth, GUID_WICPixelFormat32bppBGR, src, w, h, outError)) {
+        return false;
+    }
+
+    // maxWidth already applied during DecodeOrientedStillWic, so pass 0 to EncodeWicSourceToJpeg.
+    return EncodeWicSourceToJpeg(wicFactory.Get(), src.Get(), outputJpegPath, 0, jpegQuality, outError);
 }
 
 bool ExtractWallpaperPreviewToJpeg(
@@ -558,7 +641,7 @@ void PostLockSyncResult(
 
     if (::PostMessageW(
             notifyHwnd,
-            WM_VELODESK_LOCKSYNC_RESULT,
+            WM_LUCASWALLPAPER_LOCKSYNC_RESULT,
             0,
             reinterpret_cast<LPARAM>(payload.get()))) {
         payload.release();
@@ -661,7 +744,15 @@ void ApplyWallpaperFromSourceAsync(WallpaperApplyRequest request) {
     const uint64_t seq = g_wallpaperApplySeq.fetch_add(1, std::memory_order_acq_rel) + 1;
 
     std::thread([request = std::move(request), absCachePath, seq]() {
-        std::lock_guard lock(g_wallpaperApplyMutex);
+        // Coalesce rapid wallpaper clicks so Explorer & WIC aren't hammered for skipped intermediate selections.
+        if (request.alwaysApplyDesktop || request.userInitiated) {
+            ::Sleep(200);
+            if (g_wallpaperApplySeq.load(std::memory_order_acquire) != seq) {
+                return;
+            }
+        }
+
+        std::lock_guard lock(*g_wallpaperApplyMutex);
         if (g_wallpaperApplySeq.load(std::memory_order_acquire) != seq) {
             return;
         }
@@ -677,8 +768,9 @@ void ApplyWallpaperFromSourceAsync(WallpaperApplyRequest request) {
             !request.videoPath.empty() &&
             std::filesystem::exists(request.videoPath, ec)) {
             std::wstring tempErr;
+            const UINT cacheMaxWidth = static_cast<UINT>(std::max(1920, ::GetSystemMetrics(SM_CXSCREEN)));
             if (ExtractWallpaperPreviewToJpeg(
-                    request.stillImagePath, request.videoPath, absCachePath, 0, 0.92f, &tempErr)) {
+                    request.stillImagePath, request.videoPath, absCachePath, cacheMaxWidth, 0.92f, &tempErr)) {
                 cacheValid = true;
                 regeneratedCache = true;
             } else if (!cacheValid) {
@@ -709,7 +801,10 @@ void ApplyWallpaperFromSourceAsync(WallpaperApplyRequest request) {
                     request.userInitiated,
                     std::move(extractErr));
             }
-            TrimProcessWorkingSet();
+            return;
+        }
+
+        if (g_wallpaperApplySeq.load(std::memory_order_acquire) != seq) {
             return;
         }
 
@@ -749,8 +844,6 @@ void ApplyWallpaperFromSourceAsync(WallpaperApplyRequest request) {
                     std::move(lockErr));
             }
         }
-
-        TrimProcessWorkingSet();
     }).detach();
 }
 

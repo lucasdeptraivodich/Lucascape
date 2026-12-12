@@ -13,13 +13,19 @@ struct WallpaperItem {
     std::wstring stillImagePath;
     std::wstring thumbPath;
     bool isLivePhoto = false;
+
+    [[nodiscard]] bool IsStaticImage() const noexcept {
+        return videoPath.empty() && !stillImagePath.empty();
+    }
+
+    [[nodiscard]] const std::wstring& PrimarySourcePath() const noexcept {
+        return IsStaticImage() ? stillImagePath : videoPath;
+    }
 };
 
 enum class MultiMonitorMode {
     SyncAll = 0,
-    Span,
-    PerMonitor,
-    PrimaryOnly
+    PerMonitor
 };
 
 enum class FullscreenPauseScope {
@@ -27,19 +33,11 @@ enum class FullscreenPauseScope {
     AllMonitors
 };
 
-enum class PerformanceProfile {
-    Auto = 0,
-    Eco,
-    Balanced,
-    Quality
-};
-
 struct MonitorWallpaperBinding {
     std::wstring monitorKey;
     std::wstring wallpaperId;
     std::wstring videoPath;
     std::wstring thumbPath;
-    bool disabled = false;
 };
 
 inline constexpr int kCurrentCacheFormatVersion = 2;
@@ -62,7 +60,6 @@ struct AppConfig {
     bool pauseOnLock = true;
     bool syncLockScreen = true;
     MultiMonitorMode multiMonitorMode = MultiMonitorMode::SyncAll;
-    PerformanceProfile performanceProfile = PerformanceProfile::Auto;
 
     std::vector<MonitorWallpaperBinding> monitorBindings;
     std::vector<WallpaperItem> library;
@@ -82,13 +79,28 @@ public:
      */
     [[nodiscard]] static std::wstring MakeWallpaperId(const std::wstring& videoPath);
 
+    [[nodiscard]] static std::string Serialize(const AppConfig& config);
+    [[nodiscard]] static bool Deserialize(
+        std::string_view jsonText,
+        AppConfig& outConfig,
+        std::wstring* outError = nullptr);
+
     /**
-     * @brief Loads configuration & gallery items from %LocalAppData%\VeloDesk\config.json.
+     * @brief Rewrites managed file paths in config from legacyDir prefix to newDir prefix.
+     */
+    static bool MigrateLegacyDataDirPaths(
+        AppConfig& config,
+        const std::wstring& legacyDir,
+        const std::wstring& newDir);
+
+    /**
+     * @brief Loads configuration & gallery items from %LocalAppData%\LucasWallpaper\config.json,
+     *        migrating legacy %LocalAppData%\VeloDesk data on first run if present.
      */
     static bool Load(AppConfig& outConfig, std::wstring* outError = nullptr);
 
     /**
-     * @brief Atomically writes %LocalAppData%\VeloDesk\config.json.
+     * @brief Atomically writes %LocalAppData%\LucasWallpaper\config.json.
      */
     static bool Save(const AppConfig& config, std::wstring* outError = nullptr);
 };

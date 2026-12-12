@@ -8,6 +8,7 @@
 #include <unknwn.h>
 #include <wrl/client.h>
 
+#include <cwctype>
 #include <filesystem>
 #include <iomanip>
 #include <sstream>
@@ -19,19 +20,20 @@ namespace velodesk {
 using Microsoft::WRL::ComPtr;
 
 // Global identifiers & IPC messages
-inline constexpr wchar_t kSingleInstanceMutex[] = L"Global\\VeloDeskSingleInstance";
-inline constexpr wchar_t kControlWindowClass[] = L"VeloDesk_ControlHiddenWindow";
-inline constexpr wchar_t kGuiWindowClass[] = L"VeloDesk_Direct2DGuiWindow";
-inline constexpr wchar_t kRenderWindowClass[] = L"VeloDesk_WallpaperRenderWindow";
-inline constexpr wchar_t kServiceName[] = L"VeloDeskSvc";
-inline constexpr wchar_t kLegacyServiceName[] = L"ZeroFrameSvc";
-inline constexpr wchar_t kServiceDisplayName[] = L"VeloDesk Instant Wallpaper Service";
-inline constexpr wchar_t kAppExeName[] = L"VeloDesk.exe";
+inline constexpr wchar_t kSingleInstanceMutex[] = L"Global\\LucasWallpaperSingleInstance";
+inline constexpr wchar_t kControlWindowClass[] = L"LucasWallpaper_ControlHiddenWindow";
+inline constexpr wchar_t kGuiWindowClass[] = L"LucasWallpaper_Direct2DGuiWindow";
+inline constexpr wchar_t kRenderWindowClass[] = L"LucasWallpaper_WallpaperRenderWindow";
+inline constexpr wchar_t kServiceName[] = L"LucasWallpaperSvc";
+inline constexpr wchar_t kLegacyVeloDeskServiceName[] = L"VeloDeskSvc";
+inline constexpr wchar_t kLegacyZeroFrameServiceName[] = L"ZeroFrameSvc";
+inline constexpr wchar_t kServiceDisplayName[] = L"Lucas Wallpaper Instant Wallpaper Service";
+inline constexpr wchar_t kAppExeName[] = L"LucasWallpaper.exe";
 
-inline constexpr UINT WM_VELODESK_SHOW_GUI = WM_APP + 10;
-inline constexpr UINT WM_VELODESK_LOCKSYNC_RESULT = WM_APP + 11;
-inline constexpr UINT WM_VELODESK_IMPORT_RESULT = WM_APP + 12;
-inline constexpr UINT WM_VELODESK_SERVICE_TOGGLED = WM_APP + 13;
+inline constexpr UINT WM_LUCASWALLPAPER_SHOW_GUI = WM_APP + 10;
+inline constexpr UINT WM_LUCASWALLPAPER_LOCKSYNC_RESULT = WM_APP + 11;
+inline constexpr UINT WM_LUCASWALLPAPER_IMPORT_RESULT = WM_APP + 12;
+inline constexpr UINT WM_LUCASWALLPAPER_SERVICE_TOGGLED = WM_APP + 13;
 
 /**
  * @brief RAII guard for COM apartment initialization.
@@ -211,6 +213,21 @@ private:
     buf.resize(::wcsnlen(buf.data(), buf.size()));
     outUrl = std::move(buf);
     return true;
+}
+
+[[nodiscard]] inline std::wstring LowerFileExtension(const std::filesystem::path& p) {
+    std::wstring ext = p.extension().wstring();
+    for (wchar_t& c : ext) {
+        c = static_cast<wchar_t>(std::towlower(c));
+    }
+    return ext;
+}
+
+[[nodiscard]] inline bool IsSupportedWallpaperExt(std::wstring_view ext) noexcept {
+    return ext == L".mp4" || ext == L".mov" || ext == L".m4v" ||
+           ext == L".heic" || ext == L".jpg" || ext == L".jpeg" ||
+           ext == L".png" || ext == L".bmp" || ext == L".webp" ||
+           ext == L".tif" || ext == L".tiff";
 }
 
 inline void TrimProcessWorkingSet() noexcept {
