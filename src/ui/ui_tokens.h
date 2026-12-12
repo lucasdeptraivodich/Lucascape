@@ -209,7 +209,7 @@ struct UiStrings {
         L"4K",
         L"Si\u00eau r\u1ed9ng",
 
-        L"Th\u01b0 vi\u1ec7n Lucas Wallpaper \u0111ang tr\u1ed1ng.\nK\u00e9o th\u1ea3 ho\u1eb7c b\u1ea5m \"+ Th\u00eam h\u00ecnh n\u1ec1n\" \u0111\u1ec3 th\u00eam video, Live Photo hay \u1ea3nh t\u0129nh.",
+        L"Th\u01b0 vi\u1ec7n Lucascape \u0111ang tr\u1ed1ng.\nK\u00e9o th\u1ea3 ho\u1eb7c b\u1ea5m \"+ Th\u00eam h\u00ecnh n\u1ec1n\" \u0111\u1ec3 th\u00eam video, Live Photo hay \u1ea3nh t\u0129nh.",
         L"Kh\u00f4ng c\u00f3 h\u00ecnh n\u1ec1n kh\u1edbp b\u1ed9 l\u1ecdc.",
         L"Th\u00eam h\u00ecnh n\u1ec1n",
 
@@ -299,7 +299,7 @@ struct UiStrings {
         L"4K",
         L"Ultrawide",
 
-        L"Lucas Wallpaper library is empty.\nDrop files here or click \"+ Add Wallpaper\" to add videos, Live Photos, or images.",
+        L"Lucascape library is empty.\nDrop files here or click \"+ Add Wallpaper\" to add videos, Live Photos, or images.",
         L"No wallpapers match the current filter.",
         L"Add Wallpaper",
 

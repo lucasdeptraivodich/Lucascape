@@ -546,7 +546,7 @@ std::filesystem::path ConfigManager::GetDataDir() {
             localAppData = GetExecutableDir();
         }
     }
-    return localAppData / L"LucasWallpaper";
+    return localAppData / L"Lucascape";
 }
 
 std::filesystem::path ConfigManager::GetLibraryDir() {
@@ -745,19 +745,26 @@ bool ConfigManager::Load(AppConfig& outConfig, std::wstring* outError) {
     std::error_code ec;
     const std::filesystem::path dataDir = GetDataDir();
     const std::filesystem::path cfgPath = GetConfigPath();
-    const std::filesystem::path legacyDir = dataDir.parent_path() / L"VeloDesk";
-    const std::filesystem::path legacyCfgPath = legacyDir / L"config.json";
+    std::filesystem::path migratedLegacyDir;
 
-    bool migratedFromLegacy = false;
-    if (!std::filesystem::exists(cfgPath, ec) && std::filesystem::exists(legacyCfgPath, ec)) {
-        // Non-destructive first-run copy preserves cached thumbnails & defragmented media.
-        std::filesystem::create_directories(dataDir, ec);
-        std::filesystem::copy(
-            legacyDir,
-            dataDir,
-            std::filesystem::copy_options::recursive | std::filesystem::copy_options::skip_existing,
-            ec);
-        migratedFromLegacy = std::filesystem::exists(cfgPath, ec);
+    if (!std::filesystem::exists(cfgPath, ec)) {
+        // Non-destructive first-run copy from the newest legacy folder preserves cache & media.
+        static constexpr const wchar_t* kLegacyFolderNames[] = {L"LucasWallpaper", L"VeloDesk"};
+        for (const wchar_t* name : kLegacyFolderNames) {
+            const std::filesystem::path candidateDir = dataDir.parent_path() / name;
+            if (std::filesystem::exists(candidateDir / L"config.json", ec)) {
+                std::filesystem::create_directories(dataDir, ec);
+                std::filesystem::copy(
+                    candidateDir,
+                    dataDir,
+                    std::filesystem::copy_options::recursive | std::filesystem::copy_options::skip_existing,
+                    ec);
+                if (std::filesystem::exists(cfgPath, ec)) {
+                    migratedLegacyDir = candidateDir;
+                }
+                break;
+            }
+        }
     }
 
     std::filesystem::create_directories(GetLibraryDir(), ec);
@@ -769,8 +776,8 @@ bool ConfigManager::Load(AppConfig& outConfig, std::wstring* outError) {
     if (!Deserialize(bytes, outConfig, outError)) {
         return false;
     }
-    if (migratedFromLegacy &&
-        MigrateLegacyDataDirPaths(outConfig, legacyDir.wstring(), dataDir.wstring())) {
+    if (!migratedLegacyDir.empty() &&
+        MigrateLegacyDataDirPaths(outConfig, migratedLegacyDir.wstring(), dataDir.wstring())) {
         static_cast<void>(WriteAllBytesAtomic(cfgPath, Serialize(outConfig), nullptr));
     }
     return true;

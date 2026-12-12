@@ -1,27 +1,27 @@
 cmake_minimum_required(VERSION 3.20)
 
-project(LucasWallpaper
-    VERSION 2.0.0
+project(Lucascape
+    VERSION 2.1.0
     DESCRIPTION "Zero-latency Windows 10/11 single-binary live wallpaper engine, service, and Direct2D GUI"
     LANGUAGES CXX RC
 )
 
 if(NOT WIN32)
-    message(FATAL_ERROR "Lucas Wallpaper targets Windows 10/11 exclusively.")
+    message(FATAL_ERROR "Lucascape targets Windows 10/11 exclusively.")
 endif()
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
-# Static MSVC CRT linking (/MT in Release, /MTd in Debug) so dist/LucasWallpaper.exe runs standalone with zero external DLLs
+# Static MSVC CRT linking (/MT in Release, /MTd in Debug) so dist/Lucascape.exe runs standalone with zero external DLLs
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 
-# Output Release executable directly to dist/LucasWallpaper.exe
+# Output Release executable directly to dist/Lucascape.exe
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/bin")
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY_RELEASE "${CMAKE_CURRENT_SOURCE_DIR}/dist")
 
-set(LUCAS_WALLPAPER_COMPILE_DEFS
+set(LUCASCAPE_COMPILE_DEFS
     UNICODE
     _UNICODE
     NOMINMAX
@@ -32,9 +32,9 @@ set(LUCAS_WALLPAPER_COMPILE_DEFS
 )
 
 # ------------------------------------------------------------------------------
-# LucasWallpaper.exe - Unified Single-Binary (Service + Pre-Warming Engine + Direct2D GUI)
+# Lucascape.exe - Unified Single-Binary (Service + Pre-Warming Engine + Direct2D GUI)
 # ------------------------------------------------------------------------------
-add_executable(LucasWallpaper WIN32
+add_executable(Lucascape WIN32
     src/main.cpp
     src/app.rc
     src/resource.h
@@ -59,13 +59,13 @@ add_executable(LucasWallpaper WIN32
     src/ui/tray_icon.cpp
 )
 
-target_include_directories(LucasWallpaper PRIVATE
+target_include_directories(Lucascape PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/src"
 )
 
-target_compile_definitions(LucasWallpaper PRIVATE ${LUCAS_WALLPAPER_COMPILE_DEFS})
+target_compile_definitions(Lucascape PRIVATE ${LUCASCAPE_COMPILE_DEFS})
 
-target_link_libraries(LucasWallpaper PRIVATE
+target_link_libraries(Lucascape PRIVATE
     d3d11.lib
     dxgi.lib
     d2d1.lib
@@ -89,14 +89,14 @@ target_link_libraries(LucasWallpaper PRIVATE
 )
 
 if(MSVC)
-    target_compile_options(LucasWallpaper PRIVATE
+    target_compile_options(Lucascape PRIVATE
         /W4
         /permissive-
         /Zc:__cplusplus
         /utf-8
         $<$<CONFIG:Release>:/O2 /Oi /GL /Gy>
     )
-    target_link_options(LucasWallpaper PRIVATE
+    target_link_options(Lucascape PRIVATE
         $<$<CONFIG:Release>:/LTCG /OPT:REF /OPT:ICF>
     )
 endif()

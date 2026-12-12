@@ -86,7 +86,7 @@ void QueueSessionLaunch(DWORD sessionId) {
     }
 }
 
-void LaunchLucasWallpaperInSession(DWORD sessionId) {
+void LaunchLucascapeInSession(DWORD sessionId) {
     if (sessionId == 0 || sessionId == 0xFFFFFFFF) {
         return;
     }
@@ -131,7 +131,7 @@ void LaunchLucasWallpaperInSession(DWORD sessionId) {
     }
 
     // Mandatory environment & desktop setup so %LocalAppData% resolves to the logged-in user's profile
-    // and LucasWallpaper.exe renders on the interactive desktop (winsta0\default).
+    // and Lucascape.exe renders on the interactive desktop (winsta0\default).
     LPVOID envBlock = nullptr;
     const BOOL hasEnv = ::CreateEnvironmentBlock(&envBlock, primaryToken, FALSE);
 
@@ -236,7 +236,7 @@ void WINAPI ServiceMain(DWORD /*argc*/, LPWSTR* /*argv*/) {
                     sessionId = g_pendingSessions.front();
                     g_pendingSessions.pop_front();
                 }
-                LaunchLucasWallpaperInSession(sessionId);
+                LaunchLucascapeInSession(sessionId);
             }
         } else {
             break;
@@ -293,7 +293,7 @@ int RunAsWindowsService() {
     return 0;
 }
 
-bool InstallLucasWallpaperService(std::wstring* outError) {
+bool InstallLucascapeService(std::wstring* outError) {
     SC_HANDLE scm = ::OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CREATE_SERVICE);
     if (!scm) {
         if (outError) {
@@ -303,7 +303,8 @@ bool InstallLucasWallpaperService(std::wstring* outError) {
         return false;
     }
 
-    // Clean up legacy VeloDeskSvc / ZeroFrameSvc if previously installed.
+    // Clean up legacy services if previously installed.
+    static_cast<void>(StopAndDeleteServiceByName(scm, kLegacyLucasWallpaperServiceName, nullptr));
     static_cast<void>(StopAndDeleteServiceByName(scm, kLegacyVeloDeskServiceName, nullptr));
     static_cast<void>(StopAndDeleteServiceByName(scm, kLegacyZeroFrameServiceName, nullptr));
 
@@ -346,7 +347,7 @@ bool InstallLucasWallpaperService(std::wstring* outError) {
 
     SERVICE_DESCRIPTIONW desc{};
     desc.lpDescription = const_cast<LPWSTR>(
-        L"Launches LucasWallpaper.exe into user sessions immediately at logon for 0ms live wallpaper startup.");
+        L"Launches Lucascape.exe into user sessions immediately at logon for 0ms live wallpaper startup.");
     ::ChangeServiceConfig2W(svc, SERVICE_CONFIG_DESCRIPTION, &desc);
 
     ::StartServiceW(svc, 0, nullptr);
@@ -355,7 +356,7 @@ bool InstallLucasWallpaperService(std::wstring* outError) {
     return true;
 }
 
-bool UninstallLucasWallpaperService(std::wstring* outError) {
+bool UninstallLucascapeService(std::wstring* outError) {
     SC_HANDLE scm = ::OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
     if (!scm) {
         if (outError) {
@@ -365,7 +366,8 @@ bool UninstallLucasWallpaperService(std::wstring* outError) {
         return false;
     }
 
-    // Clean up LucasWallpaperSvc and any legacy VeloDeskSvc / ZeroFrameSvc.
+    // Clean up LucascapeSvc and any legacy services.
+    static_cast<void>(StopAndDeleteServiceByName(scm, kLegacyLucasWallpaperServiceName, nullptr));
     static_cast<void>(StopAndDeleteServiceByName(scm, kLegacyVeloDeskServiceName, nullptr));
     static_cast<void>(StopAndDeleteServiceByName(scm, kLegacyZeroFrameServiceName, nullptr));
     const bool ok = StopAndDeleteServiceByName(scm, kServiceName, outError);
@@ -373,7 +375,7 @@ bool UninstallLucasWallpaperService(std::wstring* outError) {
     return ok;
 }
 
-bool IsLucasWallpaperServiceInstalled() noexcept {
+bool IsLucascapeServiceInstalled() noexcept {
     SC_HANDLE scm = ::OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
     if (!scm) return false;
     SC_HANDLE svc = ::OpenServiceW(scm, kServiceName, SERVICE_QUERY_STATUS);

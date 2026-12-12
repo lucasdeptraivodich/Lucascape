@@ -813,7 +813,7 @@ void PostLockSyncResult(
 
     if (::PostMessageW(
             notifyHwnd,
-            WM_LUCASWALLPAPER_LOCKSYNC_RESULT,
+            WM_LUCASCAPE_LOCKSYNC_RESULT,
             0,
             reinterpret_cast<LPARAM>(payload.get()))) {
         payload.release();

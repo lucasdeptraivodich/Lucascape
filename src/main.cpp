@@ -66,7 +66,7 @@ struct MediaPlayerSlot {
     std::unique_ptr<velodesk::MediaEnginePlayer> player;
 };
 
-struct LucasWallpaperApp {
+struct LucascapeApp {
     HINSTANCE hInstance = nullptr;
     HWND controlHwnd = nullptr;
     UINT taskbarCreatedMsg = 0;
@@ -293,7 +293,7 @@ void ResolveMonitorTargetForConfig(
     return true;
 }
 
-[[nodiscard]] bool AnySlotReady(const LucasWallpaperApp& app) noexcept {
+[[nodiscard]] bool AnySlotReady(const LucascapeApp& app) noexcept {
     for (const auto& slot : app.playerSlots) {
         if (slot->player && slot->player->IsReady()) {
             return true;
@@ -302,7 +302,7 @@ void ResolveMonitorTargetForConfig(
     return false;
 }
 
-[[nodiscard]] bool AnySlotError(const LucasWallpaperApp& app) noexcept {
+[[nodiscard]] bool AnySlotError(const LucascapeApp& app) noexcept {
     for (const auto& slot : app.playerSlots) {
         if (slot->player && slot->player->HasError()) {
             return true;
@@ -311,7 +311,7 @@ void ResolveMonitorTargetForConfig(
     return false;
 }
 
-void ApplySlotAudioStates(LucasWallpaperApp& app) {
+void ApplySlotAudioStates(LucascapeApp& app) {
     bool audioAssigned = false;
     for (auto& slot : app.playerSlots) {
         if (!slot->player || slot->isStaticImage) {
@@ -325,7 +325,7 @@ void ApplySlotAudioStates(LucasWallpaperApp& app) {
     }
 }
 
-void UpdateEffectivePlayback(LucasWallpaperApp& app) {
+void UpdateEffectivePlayback(LucascapeApp& app) {
     if (app.playerSlots.empty()) {
         return;
     }
@@ -367,7 +367,7 @@ void UpdateEffectivePlayback(LucasWallpaperApp& app) {
     }
 }
 
-void RefreshMissingCache(LucasWallpaperApp& app) {
+void RefreshMissingCache(LucascapeApp& app) {
     app.missingWallpaperIds.clear();
     std::error_code ec;
     for (const auto& item : app.config.library) {
@@ -419,7 +419,7 @@ LRESULT CALLBACK RenderSurfaceWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
     }
 }
 
-void RebuildPlaybackTopology(LucasWallpaperApp& app) {
+void RebuildPlaybackTopology(LucascapeApp& app) {
     app.monitors = velodesk::DesktopHook::EnumerateMonitors();
     size_t primaryIdx = 0;
     for (size_t i = 0; i < app.monitors.size(); ++i) {
@@ -659,11 +659,11 @@ void RebuildPlaybackTopology(LucasWallpaperApp& app) {
     UpdateEffectivePlayback(app);
 }
 
-const velodesk::WallpaperItem* FindActiveLibraryItem(const LucasWallpaperApp& app) noexcept {
+const velodesk::WallpaperItem* FindActiveLibraryItem(const LucascapeApp& app) noexcept {
     return FindLibraryItemConst(app.config, app.config.activeId);
 }
 
-[[nodiscard]] bool HasActiveSource(const LucasWallpaperApp& app) noexcept {
+[[nodiscard]] bool HasActiveSource(const LucascapeApp& app) noexcept {
     if (!app.config.activeVideoPath.empty()) {
         return true;
     }
@@ -671,7 +671,7 @@ const velodesk::WallpaperItem* FindActiveLibraryItem(const LucasWallpaperApp& ap
     return activeItem && !activeItem->PrimarySourcePath().empty();
 }
 
-void ApplyWallpaperItemMedia(LucasWallpaperApp& app, const velodesk::WallpaperItem& item) {
+void ApplyWallpaperItemMedia(LucascapeApp& app, const velodesk::WallpaperItem& item) {
     velodesk::WallpaperApplyRequest req;
     req.wallpaperId = item.id;
     req.stillImagePath = item.stillImagePath;
@@ -688,7 +688,7 @@ void ApplyWallpaperItemMedia(LucasWallpaperApp& app, const velodesk::WallpaperIt
 }
 
 void ScheduleLockScreenSync(
-    LucasWallpaperApp& app,
+    LucascapeApp& app,
     bool onlyIfNeeded,
     bool allowRegenerateCache,
     bool userInitiated) {
@@ -713,7 +713,7 @@ void ScheduleLockScreenSync(
     velodesk::ApplyWallpaperFromSourceAsync(std::move(req));
 }
 
-void OpenControlGui(LucasWallpaperApp& app) {
+void OpenControlGui(LucascapeApp& app) {
     if (app.controlHwnd) {
         ::KillTimer(app.controlHwnd, kGuiTrimTimerId);
     }
@@ -748,7 +748,7 @@ void OpenControlGui(LucasWallpaperApp& app) {
     }
 }
 
-void ActivateWallpaperItem(LucasWallpaperApp& app, const velodesk::WallpaperItem& item, int targetMonitorIndex) {
+void ActivateWallpaperItem(LucascapeApp& app, const velodesk::WallpaperItem& item, int targetMonitorIndex) {
     std::error_code ec;
     const std::wstring& srcPath = item.PrimarySourcePath();
     const bool mediaExists = !srcPath.empty() && std::filesystem::exists(srcPath, ec);
@@ -828,7 +828,7 @@ void ActivateWallpaperItem(LucasWallpaperApp& app, const velodesk::WallpaperItem
     app.gui.Refresh();
 }
 
-void ProcessDroppedOrPickedInputs(LucasWallpaperApp& app, const std::vector<std::wstring>& rawPaths) {
+void ProcessDroppedOrPickedInputs(LucascapeApp& app, const std::vector<std::wstring>& rawPaths) {
     if (rawPaths.empty()) {
         return;
     }
@@ -891,7 +891,7 @@ void ProcessDroppedOrPickedInputs(LucasWallpaperApp& app, const std::vector<std:
             }
 
             // Losslessly convert fragmented DASH MP4s (e.g. ftypdash / moof+mdat) into standard
-            // non-fragmented MP4s inside %LocalAppData%\LucasWallpaper\media\ so Windows Media Foundation
+            // non-fragmented MP4s inside %LocalAppData%\Lucascape\media\ so Windows Media Foundation
             // can extract frames and loop playback directly at 0ms boot.
             std::filesystem::path effectiveVideo = resolvedVideo;
             if (!resolvedVideo.empty()) {
@@ -941,7 +941,7 @@ void ProcessDroppedOrPickedInputs(LucasWallpaperApp& app, const std::vector<std:
         if (ctrlHwnd && ::IsWindow(ctrlHwnd)) {
             if (::PostMessageW(
                     ctrlHwnd,
-                    velodesk::WM_LUCASWALLPAPER_IMPORT_RESULT,
+                    velodesk::WM_LUCASCAPE_IMPORT_RESULT,
                     0,
                     reinterpret_cast<LPARAM>(payload.get()))) {
                 payload.release();
@@ -950,7 +950,7 @@ void ProcessDroppedOrPickedInputs(LucasWallpaperApp& app, const std::vector<std:
     }).detach();
 }
 
-void DeleteWallpaperFromLibrary(LucasWallpaperApp& app, const std::wstring& id) {
+void DeleteWallpaperFromLibrary(LucascapeApp& app, const std::wstring& id) {
     auto it = std::find_if(app.config.library.begin(), app.config.library.end(), [&](const auto& item) {
         return item.id == id;
     });
@@ -1026,22 +1026,22 @@ void DeleteWallpaperFromLibrary(LucasWallpaperApp& app, const std::wstring& id) 
     app.gui.Refresh();
 }
 
-void ToggleInstantBootService(LucasWallpaperApp& app) {
+void ToggleInstantBootService(LucascapeApp& app) {
     if (app.serviceToggleBusy) {
         return;
     }
 
-    const bool currentlyInstalled = velodesk::IsLucasWallpaperServiceInstalled();
+    const bool currentlyInstalled = velodesk::IsLucascapeServiceInstalled();
     std::wstring err;
 
     if (IsProcessElevated()) {
         const bool ok = currentlyInstalled
-            ? velodesk::UninstallLucasWallpaperService(&err)
-            : velodesk::InstallLucasWallpaperService(&err);
+            ? velodesk::UninstallLucascapeService(&err)
+            : velodesk::InstallLucascapeService(&err);
         if (!ok && !err.empty()) {
             app.gui.SetNotice(err);
         }
-        app.serviceInstalled = velodesk::IsLucasWallpaperServiceInstalled();
+        app.serviceInstalled = velodesk::IsLucascapeServiceInstalled();
         app.gui.Refresh();
         return;
     }
@@ -1065,16 +1065,16 @@ void ToggleInstantBootService(LucasWallpaperApp& app) {
             ::WaitForSingleObject(hProc, 15000);
             ::CloseHandle(hProc);
             if (ctrlHwnd && ::IsWindow(ctrlHwnd)) {
-                ::PostMessageW(ctrlHwnd, velodesk::WM_LUCASWALLPAPER_SERVICE_TOGGLED, 0, 0);
+                ::PostMessageW(ctrlHwnd, velodesk::WM_LUCASCAPE_SERVICE_TOGGLED, 0, 0);
             }
         }).detach();
     } else {
-        app.serviceInstalled = velodesk::IsLucasWallpaperServiceInstalled();
+        app.serviceInstalled = velodesk::IsLucascapeServiceInstalled();
         app.gui.Refresh();
     }
 }
 
-void StartLegacyMetadataBackfill(LucasWallpaperApp& app) {
+void StartLegacyMetadataBackfill(LucascapeApp& app) {
     struct ProbeTarget {
         std::wstring id;
         std::wstring stillPath;
@@ -1102,7 +1102,7 @@ void StartLegacyMetadataBackfill(LucasWallpaperApp& app) {
         if (!payload->entries.empty() && ctrlHwnd && ::IsWindow(ctrlHwnd)) {
             if (::PostMessageW(
                     ctrlHwnd,
-                    velodesk::WM_LUCASWALLPAPER_METADATA_RESULT,
+                    velodesk::WM_LUCASCAPE_METADATA_RESULT,
                     0,
                     reinterpret_cast<LPARAM>(payload.get()))) {
                 payload.release();
@@ -1111,7 +1111,7 @@ void StartLegacyMetadataBackfill(LucasWallpaperApp& app) {
     }).detach();
 }
 
-void RunHealthAndPowerChecks(LucasWallpaperApp& app) {
+void RunHealthAndPowerChecks(LucascapeApp& app) {
     app.tray.EnsureCreated(false);
     if (app.bootSettlePending) {
         return;
@@ -1159,10 +1159,10 @@ void RunHealthAndPowerChecks(LucasWallpaperApp& app) {
 }
 
 LRESULT CALLBACK ControlWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
-    auto* app = reinterpret_cast<LucasWallpaperApp*>(::GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    auto* app = reinterpret_cast<LucascapeApp*>(::GetWindowLongPtrW(hwnd, GWLP_USERDATA));
     if (msg == WM_NCCREATE) {
         const auto* cs = reinterpret_cast<const CREATESTRUCTW*>(lParam);
-        app = static_cast<LucasWallpaperApp*>(cs->lpCreateParams);
+        app = static_cast<LucascapeApp*>(cs->lpCreateParams);
         ::SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(app));
         return TRUE;
     }
@@ -1241,11 +1241,11 @@ LRESULT CALLBACK ControlWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             }
             return TRUE;
 
-        case velodesk::WM_LUCASWALLPAPER_SHOW_GUI:
+        case velodesk::WM_LUCASCAPE_SHOW_GUI:
             OpenControlGui(*app);
             return 1;
 
-        case velodesk::WM_LUCASWALLPAPER_LOCKSYNC_RESULT: {
+        case velodesk::WM_LUCASCAPE_LOCKSYNC_RESULT: {
             std::unique_ptr<velodesk::LockSyncResultPayload> result(
                 reinterpret_cast<velodesk::LockSyncResultPayload*>(lParam));
             if (!result || !app->config.syncLockScreen) {
@@ -1281,7 +1281,7 @@ LRESULT CALLBACK ControlWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             return 0;
         }
 
-        case velodesk::WM_LUCASWALLPAPER_IMPORT_RESULT: {
+        case velodesk::WM_LUCASCAPE_IMPORT_RESULT: {
             std::unique_ptr<ImportBatchResultPayload> result(
                 reinterpret_cast<ImportBatchResultPayload*>(lParam));
             if (!result) {
@@ -1314,7 +1314,7 @@ LRESULT CALLBACK ControlWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             return 0;
         }
 
-        case velodesk::WM_LUCASWALLPAPER_METADATA_RESULT: {
+        case velodesk::WM_LUCASCAPE_METADATA_RESULT: {
             std::unique_ptr<MetadataBackfillResultPayload> result(
                 reinterpret_cast<MetadataBackfillResultPayload*>(lParam));
             if (!result) {
@@ -1340,9 +1340,9 @@ LRESULT CALLBACK ControlWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             return 0;
         }
 
-        case velodesk::WM_LUCASWALLPAPER_SERVICE_TOGGLED:
+        case velodesk::WM_LUCASCAPE_SERVICE_TOGGLED:
             app->serviceToggleBusy = false;
-            app->serviceInstalled = velodesk::IsLucasWallpaperServiceInstalled();
+            app->serviceInstalled = velodesk::IsLucascapeServiceInstalled();
             app->gui.Refresh();
             return 0;
 
@@ -1357,24 +1357,24 @@ LRESULT CALLBACK ControlWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             while (::PeekMessageW(
                        &drainMsg,
                        hwnd,
-                       velodesk::WM_LUCASWALLPAPER_LOCKSYNC_RESULT,
-                       velodesk::WM_LUCASWALLPAPER_LOCKSYNC_RESULT,
+                       velodesk::WM_LUCASCAPE_LOCKSYNC_RESULT,
+                       velodesk::WM_LUCASCAPE_LOCKSYNC_RESULT,
                        PM_REMOVE)) {
                 delete reinterpret_cast<velodesk::LockSyncResultPayload*>(drainMsg.lParam);
             }
             while (::PeekMessageW(
                        &drainMsg,
                        hwnd,
-                       velodesk::WM_LUCASWALLPAPER_IMPORT_RESULT,
-                       velodesk::WM_LUCASWALLPAPER_IMPORT_RESULT,
+                       velodesk::WM_LUCASCAPE_IMPORT_RESULT,
+                       velodesk::WM_LUCASCAPE_IMPORT_RESULT,
                        PM_REMOVE)) {
                 delete reinterpret_cast<ImportBatchResultPayload*>(drainMsg.lParam);
             }
             while (::PeekMessageW(
                        &drainMsg,
                        hwnd,
-                       velodesk::WM_LUCASWALLPAPER_METADATA_RESULT,
-                       velodesk::WM_LUCASWALLPAPER_METADATA_RESULT,
+                       velodesk::WM_LUCASCAPE_METADATA_RESULT,
+                       velodesk::WM_LUCASCAPE_METADATA_RESULT,
                        PM_REMOVE)) {
                 delete reinterpret_cast<MetadataBackfillResultPayload*>(drainMsg.lParam);
             }
@@ -1405,10 +1405,10 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*lp
         return velodesk::RunAsWindowsService();
     }
     if (mode == LaunchMode::InstallService) {
-        return velodesk::InstallLucasWallpaperService() ? 0 : 1;
+        return velodesk::InstallLucascapeService() ? 0 : 1;
     }
     if (mode == LaunchMode::UninstallService) {
-        return velodesk::UninstallLucasWallpaperService() ? 0 : 1;
+        return velodesk::UninstallLucascapeService() ? 0 : 1;
     }
 
     const bool isAutostart = (mode == LaunchMode::AutostartBackground);
@@ -1423,7 +1423,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*lp
         if (!isAutostart) {
             if (HWND existingCtrl = ::FindWindowW(velodesk::kControlWindowClass, nullptr)) {
                 ::AllowSetForegroundWindow(ASFW_ANY);
-                ::PostMessageW(existingCtrl, velodesk::WM_LUCASWALLPAPER_SHOW_GUI, 0, 0);
+                ::PostMessageW(existingCtrl, velodesk::WM_LUCASCAPE_SHOW_GUI, 0, 0);
             }
         }
         ::CloseHandle(instanceMutex);
@@ -1436,11 +1436,11 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*lp
         return 1;
     }
 
-    LucasWallpaperApp app;
+    LucascapeApp app;
     app.hInstance = hInstance;
     velodesk::ConfigManager::Load(app.config);
     app.targetMonitorIndex = (app.config.multiMonitorMode == velodesk::MultiMonitorMode::PerMonitor) ? 0 : -1;
-    app.serviceInstalled = velodesk::IsLucasWallpaperServiceInstalled();
+    app.serviceInstalled = velodesk::IsLucascapeServiceInstalled();
 
     WNDCLASSEXW ctrlWc{};
     ctrlWc.cbSize = sizeof(ctrlWc);
@@ -1452,7 +1452,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*lp
     app.controlHwnd = ::CreateWindowExW(
         WS_EX_TOOLWINDOW,
         velodesk::kControlWindowClass,
-        L"LucasWallpaperControl",
+        L"LucascapeControl",
         WS_OVERLAPPED,
         0, 0, 0, 0,
         nullptr,
@@ -1470,7 +1470,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*lp
     if (app.taskbarCreatedMsg != 0) {
         ::ChangeWindowMessageFilterEx(app.controlHwnd, app.taskbarCreatedMsg, MSGFLT_ALLOW, nullptr);
     }
-    ::ChangeWindowMessageFilterEx(app.controlHwnd, velodesk::WM_LUCASWALLPAPER_SHOW_GUI, MSGFLT_ALLOW, nullptr);
+    ::ChangeWindowMessageFilterEx(app.controlHwnd, velodesk::WM_LUCASCAPE_SHOW_GUI, MSGFLT_ALLOW, nullptr);
     ::WTSRegisterSessionNotification(app.controlHwnd, NOTIFY_FOR_THIS_SESSION);
 
     // 3. On interactive start, attach immediately; on boot autostart, let cached_first_frame.jpg

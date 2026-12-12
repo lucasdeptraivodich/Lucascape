@@ -235,7 +235,7 @@ void ApplyAttachmentAndGeometry(DesktopSurfaceInfo& info) noexcept {
     HWND hwnd = ::CreateWindowExW(
         WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT,
         kRenderWindowClass,
-        L"Lucas Wallpaper Render Surface",
+        L"Lucascape Render Surface",
         WS_POPUP,
         mon.monitorRect.left,
         mon.monitorRect.top,

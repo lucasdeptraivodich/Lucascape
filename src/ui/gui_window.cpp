@@ -26,7 +26,7 @@ constexpr UINT_PTR kUiRefreshTimerId = 1;
 constexpr UINT kUiRefreshIntervalMs = 500;
 constexpr UINT_PTR kNoticeTimerId = 2;
 constexpr UINT kNoticeDurationMs = 6000;
-constexpr std::wstring_view kAppTitle = L"Lucas Wallpaper";
+constexpr std::wstring_view kAppTitle = L"Lucascape";
 
 [[nodiscard]] uint64_t HashCombine(uint64_t h, uint64_t val) noexcept {
     h ^= val + 0x9E3779B97F4A7C15ULL + (h << 6) + (h >> 2);
@@ -1277,14 +1277,26 @@ void GuiWindow::DrawSidebar(const RuntimeStatus& st, const AppConfig& cfg, const
         brush_.Get(),
         1.0f);
 
-    // Top Brand Header
+    // Top Brand Header (Lucascape prism badge)
     const D2D1_RECT_F brandBadge = D2D1::RectF(16.0f, 22.0f, 38.0f, 44.0f);
     brush_->SetColor(HexColor(theme_.bgSurface));
     renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(brandBadge, 6.0f, 6.0f), brush_.Get());
     brush_->SetColor(HexColor(theme_.borderHairlineRgb, kBorderStrongAlpha));
     renderTarget_->DrawRoundedRectangle(D2D1::RoundedRect(brandBadge, 6.0f, 6.0f), brush_.Get(), 1.0f);
-    brush_->SetColor(HexColor(theme_.accentPrimary));
-    renderTarget_->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(21.0f, 27.0f, 33.0f, 39.0f), 2.0f, 2.0f), brush_.Get(), 1.4f);
+    {
+        ComPtr<ID2D1PathGeometry> prism;
+        ComPtr<ID2D1GeometrySink> sink;
+        if (SUCCEEDED(d2dFactory_->CreatePathGeometry(&prism)) && SUCCEEDED(prism->Open(&sink))) {
+            sink->BeginFigure(D2D1::Point2F(27.0f, 26.5f), D2D1_FIGURE_BEGIN_HOLLOW);
+            sink->AddLine(D2D1::Point2F(32.8f, 37.5f));
+            sink->AddLine(D2D1::Point2F(21.2f, 37.5f));
+            sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+            sink->Close();
+            brush_->SetColor(HexColor(theme_.accentPrimary));
+            renderTarget_->DrawGeometry(prism.Get(), brush_.Get(), 1.4f);
+        }
+        renderTarget_->DrawLine(D2D1::Point2F(20.5f, 25.0f), D2D1::Point2F(31.5f, 39.5f), brush_.Get(), 1.1f);
+    }
 
     brush_->SetColor(HexColor(theme_.textPrimary));
     renderTarget_->DrawTextW(

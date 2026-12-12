@@ -5,24 +5,24 @@
 namespace velodesk {
 
 /**
- * @brief Runs LucasWallpaper.exe as a Windows Service via StartServiceCtrlDispatcherW (--service).
+ * @brief Runs Lucascape.exe as a Windows Service via StartServiceCtrlDispatcherW (--service).
  */
 int RunAsWindowsService();
 
 /**
- * @brief Installs and starts LucasWallpaperSvc pointing to "<exeDir>\LucasWallpaper.exe" --service.
- *        Also stops and removes legacy VeloDeskSvc / ZeroFrameSvc if present.
+ * @brief Installs and starts LucascapeSvc pointing to "<exeDir>\Lucascape.exe" --service.
+ *        Also stops and removes legacy LucasWallpaperSvc / VeloDeskSvc / ZeroFrameSvc if present.
  */
-[[nodiscard]] bool InstallLucasWallpaperService(std::wstring* outError = nullptr);
+[[nodiscard]] bool InstallLucascapeService(std::wstring* outError = nullptr);
 
 /**
- * @brief Stops and removes LucasWallpaperSvc (and legacy VeloDeskSvc / ZeroFrameSvc if present).
+ * @brief Stops and removes LucascapeSvc (and legacy services if present).
  */
-[[nodiscard]] bool UninstallLucasWallpaperService(std::wstring* outError = nullptr);
+[[nodiscard]] bool UninstallLucascapeService(std::wstring* outError = nullptr);
 
 /**
- * @brief Queries SCM to check whether LucasWallpaperSvc is currently registered.
+ * @brief Queries SCM to check whether LucascapeSvc is currently registered.
  */
-[[nodiscard]] bool IsLucasWallpaperServiceInstalled() noexcept;
+[[nodiscard]] bool IsLucascapeServiceInstalled() noexcept;
 
 }  // namespace velodesk

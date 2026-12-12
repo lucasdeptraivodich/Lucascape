@@ -70,7 +70,7 @@ bool TrayIcon::EnsureCreated(bool forceReadd) {
     nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
     nid.uCallbackMessage = kCallbackMessage;
     nid.hIcon = trayIconHandle_ ? trayIconHandle_ : ::LoadIconW(nullptr, IDI_APPLICATION);
-    ::wcscpy_s(nid.szTip, L"Lucas Wallpaper");
+    ::wcscpy_s(nid.szTip, L"Lucascape");
 
     if (created_) {
         if (::Shell_NotifyIconW(NIM_MODIFY, &nid) != FALSE) {
@@ -129,7 +129,7 @@ void TrayIcon::ShowContextMenu() {
     HMENU menu = ::CreatePopupMenu();
     if (!menu) return;
 
-    ::AppendMenuW(menu, MF_STRING, IDM_OPEN_GUI, english ? L"Open Lucas Wallpaper" : L"M\u1edf Lucas Wallpaper");
+    ::AppendMenuW(menu, MF_STRING, IDM_OPEN_GUI, english ? L"Open Lucascape" : L"M\u1edf Lucascape");
     ::AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     ::AppendMenuW(
         menu,
@@ -142,7 +142,7 @@ void TrayIcon::ShowContextMenu() {
         IDM_TOGGLE_MUTE,
         english ? (muted ? L"Unmute" : L"Mute") : (muted ? L"B\u1eadt \u00e2m thanh" : L"T\u1eaft ti\u1ebfng"));
     ::AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    ::AppendMenuW(menu, MF_STRING, IDM_EXIT_APP, english ? L"Exit Lucas Wallpaper" : L"Tho\u00e1t Lucas Wallpaper");
+    ::AppendMenuW(menu, MF_STRING, IDM_EXIT_APP, english ? L"Exit Lucascape" : L"Tho\u00e1t Lucascape");
 
     ::SetMenuDefaultItem(menu, IDM_OPEN_GUI, FALSE);
     ::SetForegroundWindow(ownerHwnd_);

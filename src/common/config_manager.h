@@ -108,13 +108,13 @@ public:
         const std::wstring& newDir);
 
     /**
-     * @brief Loads configuration & gallery items from %LocalAppData%\LucasWallpaper\config.json,
-     *        migrating legacy %LocalAppData%\VeloDesk data on first run if present.
+     * @brief Loads configuration & gallery items from %LocalAppData%\Lucascape\config.json,
+     *        migrating legacy %LocalAppData%\LucasWallpaper or VeloDesk data on first run if present.
      */
     static bool Load(AppConfig& outConfig, std::wstring* outError = nullptr);
 
     /**
-     * @brief Atomically writes %LocalAppData%\LucasWallpaper\config.json.
+     * @brief Atomically writes %LocalAppData%\Lucascape\config.json.
      */
     static bool Save(const AppConfig& config, std::wstring* outError = nullptr);
 };
