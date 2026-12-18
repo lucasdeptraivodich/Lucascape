@@ -546,7 +546,7 @@ std::filesystem::path ConfigManager::GetDataDir() {
             localAppData = GetExecutableDir();
         }
     }
-    return localAppData / L"Lucascape";
+    return localAppData / L"KinoWall";
 }
 
 std::filesystem::path ConfigManager::GetLibraryDir() {
@@ -611,6 +611,60 @@ std::wstring ConfigManager::MakeWallpaperId(const std::wstring& videoPath) {
     std::wostringstream oss;
     oss << std::hex << std::nouppercase << std::setw(16) << std::setfill(L'0') << hash << L"_" << cleanStem;
     return oss.str();
+}
+
+size_t ConfigManager::FindMatchingLibraryItemIndex(
+    const std::vector<WallpaperItem>& library,
+    const WallpaperItem& incoming) {
+
+    const std::wstring& incomingSrc = incoming.PrimarySourcePath();
+
+    // Pass 1: exact ID or case-insensitive source path match.
+    for (size_t i = 0; i < library.size(); ++i) {
+        const auto& existing = library[i];
+        if (!incoming.id.empty() && existing.id == incoming.id) {
+            return i;
+        }
+        const std::wstring& existingSrc = existing.PrimarySourcePath();
+        if (!incomingSrc.empty() && !existingSrc.empty() &&
+            ::_wcsicmp(existingSrc.c_str(), incomingSrc.c_str()) == 0) {
+            return i;
+        }
+    }
+
+    // Pass 2: same media kind (static vs live/video) and same filename+extension across folders
+    // (also covers fragmented MP4s stored in %LocalAppData%\Lucascape\media\<id>.mp4 via item.name).
+    const std::wstring incomingExt = LowerFileExtension(incomingSrc);
+    const std::wstring incomingFile = std::filesystem::path(incomingSrc).filename().wstring();
+    const std::wstring incomingNameExt = !incoming.name.empty() ? (incoming.name + incomingExt) : std::wstring{};
+
+    for (size_t i = 0; i < library.size(); ++i) {
+        const auto& existing = library[i];
+        if (existing.IsStaticImage() != incoming.IsStaticImage()) {
+            continue;
+        }
+        const std::wstring& existingSrc = existing.PrimarySourcePath();
+        if (existingSrc.empty()) {
+            continue;
+        }
+        const std::wstring existingExt = LowerFileExtension(existingSrc);
+        if (::_wcsicmp(existingExt.c_str(), incomingExt.c_str()) != 0) {
+            continue;
+        }
+        const std::wstring existingFile = std::filesystem::path(existingSrc).filename().wstring();
+        if (!incomingFile.empty() && !existingFile.empty() &&
+            ::_wcsicmp(existingFile.c_str(), incomingFile.c_str()) == 0) {
+            return i;
+        }
+        if (!incomingNameExt.empty() && !existing.name.empty()) {
+            const std::wstring existingNameExt = existing.name + existingExt;
+            if (::_wcsicmp(existingNameExt.c_str(), incomingNameExt.c_str()) == 0) {
+                return i;
+            }
+        }
+    }
+
+    return library.size();
 }
 
 std::string ConfigManager::Serialize(const AppConfig& config) {
@@ -749,7 +803,8 @@ bool ConfigManager::Load(AppConfig& outConfig, std::wstring* outError) {
 
     if (!std::filesystem::exists(cfgPath, ec)) {
         // Non-destructive first-run copy from the newest legacy folder preserves cache & media.
-        static constexpr const wchar_t* kLegacyFolderNames[] = {L"LucasWallpaper", L"VeloDesk"};
+        static constexpr const wchar_t* kLegacyFolderNames[] = {
+            L"Lucascape", L"LucasWallpaper", L"VeloDesk"};
         for (const wchar_t* name : kLegacyFolderNames) {
             const std::filesystem::path candidateDir = dataDir.parent_path() / name;
             if (std::filesystem::exists(candidateDir / L"config.json", ec)) {

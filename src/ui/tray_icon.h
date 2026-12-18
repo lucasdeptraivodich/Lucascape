@@ -8,11 +8,7 @@ namespace velodesk {
 
 struct TrayCallbacks {
     std::function<void()> onOpenGui;
-    std::function<void()> onTogglePause;
-    std::function<void()> onToggleMute;
     std::function<void()> onExitApp;
-    std::function<bool()> queryPaused;
-    std::function<bool()> queryMuted;
     std::function<bool()> queryEnglish;
 };
 

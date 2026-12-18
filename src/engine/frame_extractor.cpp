@@ -1,4 +1,5 @@
 #include "engine/frame_extractor.h"
+#include "common/crash_guard.h"
 #include "common/win_helpers.h"
 
 #include <mfapi.h>
@@ -263,7 +264,8 @@ bool ExtractFirstFrameToJpeg(
     float jpegQuality,
     std::wstring* outError) {
 
-    if (!std::filesystem::exists(videoPath)) {
+    std::error_code ec;
+    if (!std::filesystem::exists(videoPath, ec)) {
         if (outError) *outError = L"Video file not found: " + videoPath;
         return false;
     }
@@ -291,7 +293,14 @@ bool ExtractFirstFrameToJpeg(
     }
 
     ComPtr<IMFSourceReader> reader;
-    hr = ::MFCreateSourceReaderFromURL(videoPath.c_str(), attrs.Get(), &reader);
+    DWORD sehCode = 0;
+    if (!RunWithSehGuard([&]() noexcept {
+            hr = ::MFCreateSourceReaderFromURL(videoPath.c_str(), attrs.Get(), reader.GetAddressOf());
+        }, &sehCode)) {
+        LogNonFatalDiagnostic(L"MF_THUMB_OPEN", L"Decoder fault while opening video");
+        if (outError) *outError = L"Video decoder crashed while opening file.";
+        return false;
+    }
     if (FAILED(hr)) {
         if (outError) *outError = L"MFCreateSourceReaderFromURL failed: " + FormatHResult(hr);
         return false;
@@ -339,7 +348,15 @@ bool ExtractFirstFrameToJpeg(
         DWORD flags = 0;
         LONGLONG ts = 0;
         ComPtr<IMFSample> candidate;
-        hr = reader->ReadSample(static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM), 0, &streamIdx, &flags, &ts, &candidate);
+        DWORD sampleSeh = 0;
+        if (!RunWithSehGuard([&]() noexcept {
+                hr = reader->ReadSample(
+                    static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM), 0, &streamIdx, &flags, &ts, candidate.GetAddressOf());
+            }, &sampleSeh)) {
+            LogNonFatalDiagnostic(L"MF_THUMB_READ", L"Decoder fault while decoding preview frame");
+            if (outError) *outError = L"Video decoder crashed while reading frame.";
+            return false;
+        }
         if (FAILED(hr)) {
             if (outError) *outError = L"ReadSample failed: " + FormatHResult(hr);
             return false;
@@ -448,25 +465,40 @@ bool ExtractFirstFrameToJpeg(
     UINT& outHeight,
     std::wstring* outError) {
 
-    if (!std::filesystem::exists(stillImagePath)) {
+    std::error_code ec;
+    if (!std::filesystem::exists(stillImagePath, ec)) {
         if (outError) *outError = L"Still image not found: " + stillImagePath;
         return false;
     }
 
     ComPtr<IWICBitmapDecoder> decoder;
-    HRESULT hr = wicFactory->CreateDecoderFromFilename(
-        stillImagePath.c_str(),
-        nullptr,
-        GENERIC_READ,
-        WICDecodeMetadataCacheOnLoad,
-        &decoder);
+    HRESULT hr = E_FAIL;
+    DWORD sehCode = 0;
+    if (!RunWithSehGuard([&]() noexcept {
+            hr = wicFactory->CreateDecoderFromFilename(
+                stillImagePath.c_str(),
+                nullptr,
+                GENERIC_READ,
+                WICDecodeMetadataCacheOnLoad,
+                decoder.GetAddressOf());
+        }, &sehCode)) {
+        LogNonFatalDiagnostic(L"WIC_DECODE", L"Codec fault opening still image");
+        if (outError) *outError = L"Image codec crashed while opening file.";
+        return false;
+    }
     if (FAILED(hr)) {
         if (outError) *outError = L"WIC CreateDecoderFromFilename failed: " + FormatHResult(hr);
         return false;
     }
 
     ComPtr<IWICBitmapFrameDecode> frame;
-    hr = decoder->GetFrame(0, &frame);
+    if (!RunWithSehGuard([&]() noexcept {
+            hr = decoder->GetFrame(0, frame.GetAddressOf());
+        }, &sehCode)) {
+        LogNonFatalDiagnostic(L"WIC_FRAME", L"Codec fault reading still image frame");
+        if (outError) *outError = L"Image codec crashed while reading frame.";
+        return false;
+    }
     if (FAILED(hr)) {
         if (outError) *outError = L"WIC GetFrame failed: " + FormatHResult(hr);
         return false;
@@ -551,9 +583,22 @@ bool DecodeStillImageBgra(
         return false;
     }
 
+    const uint64_t pixelCount = static_cast<uint64_t>(outWidth) * static_cast<uint64_t>(outHeight);
+    if (outWidth == 0 || outHeight == 0 || pixelCount > 64ULL * 1024ULL * 1024ULL) {
+        if (outError) *outError = L"Image dimensions exceed safe memory limit.";
+        return false;
+    }
     const UINT stride = outWidth * 4;
-    outPixels.resize(static_cast<size_t>(stride) * outHeight);
-    hr = src->CopyPixels(nullptr, stride, static_cast<UINT>(outPixels.size()), outPixels.data());
+    outPixels.resize(static_cast<size_t>(pixelCount) * 4);
+    DWORD sehCode = 0;
+    if (!RunWithSehGuard([&]() noexcept {
+            hr = src->CopyPixels(nullptr, stride, static_cast<UINT>(outPixels.size()), outPixels.data());
+        }, &sehCode)) {
+        outPixels.clear();
+        LogNonFatalDiagnostic(L"WIC_PIXELS", L"Codec fault copying still image pixels");
+        if (outError) *outError = L"Image codec crashed while decoding pixels.";
+        return false;
+    }
     if (FAILED(hr)) {
         outPixels.clear();
         if (outError) *outError = L"CopyPixels failed: " + FormatHResult(hr);
@@ -602,12 +647,19 @@ bool ExtractWallpaperPreviewToJpeg(
     float jpegQuality,
     std::wstring* outError) {
 
-    if (!stillImagePath.empty() && std::filesystem::exists(stillImagePath)) {
-        std::wstring stillErr;
+    std::wstring stillErr;
+    std::error_code ec;
+    if (!stillImagePath.empty() && std::filesystem::exists(stillImagePath, ec)) {
         if (ExtractStillImageToJpeg(stillImagePath, outputJpegPath, maxWidth, jpegQuality, &stillErr)) {
             return true;
         }
         // Automatic fallback if system lacks HEIF/HEIC WIC codec -> decode frame 00:00.000 from .MOV.
+    }
+    if (videoPath.empty()) {
+        if (outError) {
+            *outError = stillErr.empty() ? (L"Still image not found: " + stillImagePath) : std::move(stillErr);
+        }
+        return false;
     }
 
     return ExtractFirstFrameToJpeg(videoPath, outputJpegPath, maxWidth, jpegQuality, outError);
@@ -813,7 +865,7 @@ void PostLockSyncResult(
 
     if (::PostMessageW(
             notifyHwnd,
-            WM_LUCASCAPE_LOCKSYNC_RESULT,
+            WM_KINOWALL_LOCKSYNC_RESULT,
             0,
             reinterpret_cast<LPARAM>(payload.get()))) {
         payload.release();
@@ -907,114 +959,148 @@ void PostLockSyncResult(
 
 }  // namespace
 
+bool PrepareWallpaperCacheFile(
+    const std::wstring& stillImagePath,
+    const std::wstring& videoPath,
+    const std::wstring& fallbackThumbPath,
+    const std::wstring& cachedImagePath,
+    bool regenerateCache,
+    UINT maxWidth,
+    std::wstring& outTargetPath,
+    bool& outRegenerated,
+    std::wstring* outError) {
+
+    outTargetPath.clear();
+    outRegenerated = false;
+    if (cachedImagePath.empty()) {
+        return false;
+    }
+
+    const std::wstring absCachePath = NormalizeAbsPath(cachedImagePath);
+    std::error_code ec;
+    bool cacheValid =
+        std::filesystem::exists(absCachePath, ec) &&
+        std::filesystem::file_size(absCachePath, ec) > 0;
+    std::wstring extractErr;
+
+    const bool hasVideo = !videoPath.empty() && std::filesystem::exists(videoPath, ec);
+    const bool hasStill = !stillImagePath.empty() && std::filesystem::exists(stillImagePath, ec);
+
+    if ((!cacheValid || regenerateCache) && (hasVideo || hasStill)) {
+        std::wstring tempErr;
+        if (ExtractWallpaperPreviewToJpeg(stillImagePath, videoPath, absCachePath, maxWidth, 0.92f, &tempErr)) {
+            cacheValid = true;
+            outRegenerated = true;
+        } else if (!cacheValid) {
+            extractErr = std::move(tempErr);
+        }
+    }
+
+    if (outRegenerated || cacheValid) {
+        outTargetPath = absCachePath;
+        return true;
+    }
+    if (!fallbackThumbPath.empty() && std::filesystem::exists(fallbackThumbPath, ec)) {
+        outTargetPath = NormalizeAbsPath(fallbackThumbPath);
+        return true;
+    }
+    if (outError) {
+        *outError = extractErr.empty() ? (L"Cached first-frame image not found: " + absCachePath) : std::move(extractErr);
+    }
+    return false;
+}
+
 void ApplyWallpaperFromSourceAsync(WallpaperApplyRequest request) {
     if (request.cachedImagePath.empty()) {
         return;
     }
 
-    const std::wstring absCachePath = NormalizeAbsPath(request.cachedImagePath);
     const uint64_t seq = g_wallpaperApplySeq.fetch_add(1, std::memory_order_acq_rel) + 1;
 
-    std::thread([request = std::move(request), absCachePath, seq]() {
-        // Coalesce rapid wallpaper clicks so Explorer & WIC aren't hammered for skipped intermediate selections.
-        if (request.alwaysApplyDesktop || request.userInitiated) {
-            ::Sleep(200);
+    std::thread([request = std::move(request), seq]() {
+        try {
+            // Coalesce rapid wallpaper clicks so Explorer & WIC aren't hammered for skipped intermediate selections.
+            if (request.alwaysApplyDesktop || request.userInitiated) {
+                ::Sleep(200);
+                if (g_wallpaperApplySeq.load(std::memory_order_acquire) != seq) {
+                    return;
+                }
+            }
+
+            std::lock_guard lock(*g_wallpaperApplyMutex);
             if (g_wallpaperApplySeq.load(std::memory_order_acquire) != seq) {
                 return;
             }
-        }
 
-        std::lock_guard lock(*g_wallpaperApplyMutex);
-        if (g_wallpaperApplySeq.load(std::memory_order_acquire) != seq) {
-            return;
-        }
-
-        std::error_code ec;
-        bool cacheValid =
-            std::filesystem::exists(absCachePath, ec) &&
-            std::filesystem::file_size(absCachePath, ec) > 0;
-        bool regeneratedCache = false;
-        std::wstring extractErr;
-
-        if ((!cacheValid || request.regenerateCache) &&
-            !request.videoPath.empty() &&
-            std::filesystem::exists(request.videoPath, ec)) {
-            std::wstring tempErr;
-            const UINT cacheMaxWidth = static_cast<UINT>(std::max(1920, ::GetSystemMetrics(SM_CXSCREEN)));
-            if (ExtractWallpaperPreviewToJpeg(
-                    request.stillImagePath, request.videoPath, absCachePath, cacheMaxWidth, 0.92f, &tempErr)) {
-                cacheValid = true;
-                regeneratedCache = true;
-            } else if (!cacheValid) {
-                extractErr = std::move(tempErr);
-            }
-        }
-
-        if (g_wallpaperApplySeq.load(std::memory_order_acquire) != seq) {
-            return;
-        }
-
-        std::wstring applyTargetPath;
-        if (regeneratedCache || cacheValid) {
-            applyTargetPath = absCachePath;
-        } else if (!request.fallbackThumbPath.empty() && std::filesystem::exists(request.fallbackThumbPath, ec)) {
-            applyTargetPath = NormalizeAbsPath(request.fallbackThumbPath);
-        }
-
-        if (applyTargetPath.empty()) {
-            if (request.syncLockScreen) {
-                if (extractErr.empty()) {
-                    extractErr = L"Cached first-frame image not found: " + absCachePath;
+            const UINT cacheMaxWidth = static_cast<UINT>(std::max(3840, ::GetSystemMetrics(SM_CXSCREEN)));
+            std::wstring applyTargetPath;
+            bool regeneratedCache = false;
+            std::wstring extractErr;
+            if (!PrepareWallpaperCacheFile(
+                    request.stillImagePath,
+                    request.videoPath,
+                    request.fallbackThumbPath,
+                    request.cachedImagePath,
+                    request.regenerateCache,
+                    cacheMaxWidth,
+                    applyTargetPath,
+                    regeneratedCache,
+                    &extractErr)) {
+                if (request.syncLockScreen) {
+                    PostLockSyncResult(
+                        request.notifyHwnd,
+                        request.wallpaperId,
+                        false,
+                        request.userInitiated,
+                        std::move(extractErr));
                 }
-                PostLockSyncResult(
-                    request.notifyHwnd,
-                    request.wallpaperId,
-                    false,
-                    request.userInitiated,
-                    std::move(extractErr));
+                return;
             }
-            return;
-        }
 
-        if (g_wallpaperApplySeq.load(std::memory_order_acquire) != seq) {
-            return;
-        }
+            if (g_wallpaperApplySeq.load(std::memory_order_acquire) != seq) {
+                return;
+            }
 
-        if (request.alwaysApplyDesktop || regeneratedCache) {
-            ::SystemParametersInfoW(
-                SPI_SETDESKWALLPAPER,
-                0,
-                const_cast<LPWSTR>(applyTargetPath.c_str()),
-                SPIF_UPDATEINIFILE | SPIF_SENDCHANGE);
-        }
+            if (request.alwaysApplyDesktop || regeneratedCache) {
+                ::SystemParametersInfoW(
+                    SPI_SETDESKWALLPAPER,
+                    0,
+                    const_cast<LPWSTR>(applyTargetPath.c_str()),
+                    SPIF_UPDATEINIFILE | SPIF_SENDCHANGE);
+            }
 
-        if (request.syncLockScreen && g_wallpaperApplySeq.load(std::memory_order_acquire) == seq) {
-            bool needApply = true;
-            bool ok = false;
-            std::wstring lockErr;
-            {
-                WinRtApartmentGuard winrtGuard;
-                if (!winrtGuard.initialized) {
-                    lockErr = winrtGuard.error;
-                } else {
-                    if (request.onlyIfLockTargetDiffers &&
-                        !regeneratedCache &&
-                        IsLockScreenPointingTo(applyTargetPath)) {
-                        needApply = false;
+            if (request.syncLockScreen && g_wallpaperApplySeq.load(std::memory_order_acquire) == seq) {
+                bool needApply = true;
+                bool ok = false;
+                std::wstring lockErr;
+                {
+                    WinRtApartmentGuard winrtGuard;
+                    if (!winrtGuard.initialized) {
+                        lockErr = winrtGuard.error;
                     } else {
-                        ok = ApplyLockScreenImageWinRt(applyTargetPath, seq, lockErr);
+                        if (request.onlyIfLockTargetDiffers &&
+                            !regeneratedCache &&
+                            IsLockScreenPointingTo(applyTargetPath)) {
+                            needApply = false;
+                        } else {
+                            ok = ApplyLockScreenImageWinRt(applyTargetPath, seq, lockErr);
+                        }
                     }
                 }
-            }
 
-            if (needApply && g_wallpaperApplySeq.load(std::memory_order_acquire) == seq) {
-                PostLockSyncResult(
-                    request.notifyHwnd,
-                    request.wallpaperId,
-                    ok,
-                    request.userInitiated,
-                    std::move(lockErr));
+                if (needApply && g_wallpaperApplySeq.load(std::memory_order_acquire) == seq) {
+                    PostLockSyncResult(
+                        request.notifyHwnd,
+                        request.wallpaperId,
+                        ok,
+                        request.userInitiated,
+                        std::move(lockErr));
+                }
             }
+        } catch (const std::exception& ex) {
+            LogNonFatalDiagnostic(L"APPLY_THREAD", Utf8ToWide(ex.what()).c_str());
+        } catch (...) {
+            LogNonFatalDiagnostic(L"APPLY_THREAD", L"Unexpected exception in ApplyWallpaperFromSourceAsync");
         }
     }).detach();
 }

@@ -12,9 +12,7 @@ constexpr UINT kTrayUid = 1;
 
 enum TrayMenuId : UINT {
     IDM_OPEN_GUI = 4001,
-    IDM_TOGGLE_PAUSE = 4002,
-    IDM_TOGGLE_MUTE = 4003,
-    IDM_EXIT_APP = 4004
+    IDM_EXIT_APP = 4002
 };
 
 }  // namespace
@@ -70,7 +68,7 @@ bool TrayIcon::EnsureCreated(bool forceReadd) {
     nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
     nid.uCallbackMessage = kCallbackMessage;
     nid.hIcon = trayIconHandle_ ? trayIconHandle_ : ::LoadIconW(nullptr, IDI_APPLICATION);
-    ::wcscpy_s(nid.szTip, L"Lucascape");
+    ::wcscpy_s(nid.szTip, L"KinoWall");
 
     if (created_) {
         if (::Shell_NotifyIconW(NIM_MODIFY, &nid) != FALSE) {
@@ -122,27 +120,14 @@ void TrayIcon::ShowContextMenu() {
     POINT pt{};
     ::GetCursorPos(&pt);
 
-    const bool paused = callbacks_.queryPaused ? callbacks_.queryPaused() : false;
-    const bool muted = callbacks_.queryMuted ? callbacks_.queryMuted() : true;
     const bool english = callbacks_.queryEnglish ? callbacks_.queryEnglish() : false;
 
     HMENU menu = ::CreatePopupMenu();
     if (!menu) return;
 
-    ::AppendMenuW(menu, MF_STRING, IDM_OPEN_GUI, english ? L"Open Lucascape" : L"M\u1edf Lucascape");
+    ::AppendMenuW(menu, MF_STRING, IDM_OPEN_GUI, english ? L"Open KinoWall" : L"M\u1edf KinoWall");
     ::AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    ::AppendMenuW(
-        menu,
-        MF_STRING,
-        IDM_TOGGLE_PAUSE,
-        english ? (paused ? L"Resume" : L"Pause") : (paused ? L"Ti\u1ebfp t\u1ee5c ph\u00e1t" : L"T\u1ea1m d\u1eebng"));
-    ::AppendMenuW(
-        menu,
-        MF_STRING,
-        IDM_TOGGLE_MUTE,
-        english ? (muted ? L"Unmute" : L"Mute") : (muted ? L"B\u1eadt \u00e2m thanh" : L"T\u1eaft ti\u1ebfng"));
-    ::AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    ::AppendMenuW(menu, MF_STRING, IDM_EXIT_APP, english ? L"Exit Lucascape" : L"Tho\u00e1t Lucascape");
+    ::AppendMenuW(menu, MF_STRING, IDM_EXIT_APP, english ? L"Exit KinoWall" : L"Tho\u00e1t KinoWall");
 
     ::SetMenuDefaultItem(menu, IDM_OPEN_GUI, FALSE);
     ::SetForegroundWindow(ownerHwnd_);
@@ -161,12 +146,6 @@ void TrayIcon::ShowContextMenu() {
     switch (cmd) {
         case IDM_OPEN_GUI:
             if (callbacks_.onOpenGui) callbacks_.onOpenGui();
-            break;
-        case IDM_TOGGLE_PAUSE:
-            if (callbacks_.onTogglePause) callbacks_.onTogglePause();
-            break;
-        case IDM_TOGGLE_MUTE:
-            if (callbacks_.onToggleMute) callbacks_.onToggleMute();
             break;
         case IDM_EXIT_APP:
             if (callbacks_.onExitApp) callbacks_.onExitApp();

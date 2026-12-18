@@ -1,4 +1,5 @@
 #include "ui/gui_window.h"
+#include "common/crash_guard.h"
 #include "common/win_helpers.h"
 #include "engine/frame_extractor.h"
 #include "resource.h"
@@ -26,7 +27,7 @@ constexpr UINT_PTR kUiRefreshTimerId = 1;
 constexpr UINT kUiRefreshIntervalMs = 500;
 constexpr UINT_PTR kNoticeTimerId = 2;
 constexpr UINT kNoticeDurationMs = 6000;
-constexpr std::wstring_view kAppTitle = L"Lucascape";
+constexpr std::wstring_view kAppTitle = L"KinoWall";
 
 [[nodiscard]] uint64_t HashCombine(uint64_t h, uint64_t val) noexcept {
     h ^= val + 0x9E3779B97F4A7C15ULL + (h << 6) + (h >> 2);
@@ -60,7 +61,6 @@ void EnableNeutralMicaWindow(HWND hwnd) noexcept {
     if (FAILED(::DwmSetWindowAttribute(hwnd, 20 /*DWMWA_USE_IMMERSIVE_DARK_MODE*/, &dark, sizeof(dark)))) {
         ::DwmSetWindowAttribute(hwnd, 19, &dark, sizeof(dark));
     }
-    // Windows 11 Mica backdrop + rounded corners + pure charcoal caption/border (no-op on Win10).
     const DWORD backdropType = 2;  // DWMSBT_MAINWINDOW (Mica)
     ::DwmSetWindowAttribute(hwnd, 38 /*DWMWA_SYSTEMBACKDROP_TYPE*/, &backdropType, sizeof(backdropType));
     const DWORD cornerPref = 2;    // DWMWCP_ROUND
@@ -97,9 +97,6 @@ void ResolveStatusDisplay(
     } else if (st.batteryPaused) {
         outText = str.statusPausedBattery;
         outHex = kStatusPausedRgb;
-    } else if (st.userPaused) {
-        outText = str.statusPausedUser;
-        outHex = kTextSecondaryRgb;
     } else if (st.mediaReady) {
         outText = str.statusPlaying;
         outHex = kStatusActiveRgb;
@@ -154,7 +151,9 @@ void FormatCardDisplayInfo(
         }
     }
 
-    if (width >= 3840 || height >= 2160) {
+    if (width >= 5120 || height >= 2880) {
+        outResTier = L"5K";
+    } else if (width >= 3840 || height >= 2160) {
         outResTier = L"4K";
     } else if (width >= 2560 || height >= 1440) {
         outResTier = L"2K";
@@ -199,10 +198,28 @@ void FormatCardDisplayInfo(
     return buf;
 }
 
-[[nodiscard]] std::wstring FormatHexColorLabel(uint32_t rgb) {
-    wchar_t buf[16]{};
-    std::swprintf(buf, ARRAYSIZE(buf), L"#%06X", rgb & 0xFFFFFFu);
-    return buf;
+[[nodiscard]] std::wstring BuildCardSubtitle(
+    const WallpaperItem& item,
+    std::wstring_view resTier,
+    bool isMissing,
+    const UiStrings& str) {
+
+    if (isMissing) {
+        return std::wstring(str.missingFileBadge);
+    }
+    std::wstring out(item.IsStaticImage()
+        ? str.mediaStatic
+        : (item.isLivePhoto ? str.mediaLivePhoto : str.mediaVideo));
+    if (!resTier.empty()) {
+        out += L" \u00b7 ";
+        out += resTier;
+    } else if (item.width > 0 && item.height > 0) {
+        out += L" \u00b7 " + std::to_wstring(item.width) + L"\u00d7" + std::to_wstring(item.height);
+    }
+    if (!item.IsStaticImage() && item.fps > 0) {
+        out += L" \u00b7 " + std::to_wstring(item.fps) + L" FPS";
+    }
+    return out;
 }
 
 }  // namespace
@@ -253,8 +270,8 @@ bool GuiWindow::EnsureWindowCreated() {
         WS_OVERLAPPEDWINDOW,
         CW_USEDEFAULT,
         CW_USEDEFAULT,
-        1180,
-        720,
+        1120,
+        630,
         nullptr,
         nullptr,
         hInstance_,
@@ -270,19 +287,32 @@ bool GuiWindow::EnsureWindowCreated() {
     RECT clientRc{
         0,
         0,
-        ::MulDiv(1180, static_cast<int>(dpi_), 96),
-        ::MulDiv(720, static_cast<int>(dpi_), 96)};
+        ::MulDiv(1120, static_cast<int>(dpi_), 96),
+        ::MulDiv(630, static_cast<int>(dpi_), 96)};
     if (!::AdjustWindowRectExForDpi(&clientRc, WS_OVERLAPPEDWINDOW, FALSE, 0, dpi_)) {
         ::AdjustWindowRectEx(&clientRc, WS_OVERLAPPEDWINDOW, FALSE, 0);
     }
-    ::SetWindowPos(
-        hwnd_,
-        nullptr,
-        0,
-        0,
-        clientRc.right - clientRc.left,
-        clientRc.bottom - clientRc.top,
-        SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+
+    int winW = clientRc.right - clientRc.left;
+    int winH = clientRc.bottom - clientRc.top;
+    int winX = 0;
+    int winY = 0;
+    UINT posFlags = SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE;
+
+    HMONITOR hMon = ::MonitorFromWindow(hwnd_, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    if (hMon && ::GetMonitorInfoW(hMon, &mi)) {
+        const int workW = mi.rcWork.right - mi.rcWork.left;
+        const int workH = mi.rcWork.bottom - mi.rcWork.top;
+        winW = std::min(winW, std::max(400, workW - ::MulDiv(24, static_cast<int>(dpi_), 96)));
+        winH = std::min(winH, std::max(360, workH - ::MulDiv(16, static_cast<int>(dpi_), 96)));
+        winX = mi.rcWork.left + (workW - winW) / 2;
+        winY = mi.rcWork.top + (workH - winH) / 2;
+        posFlags = SWP_NOZORDER | SWP_NOACTIVATE;
+    }
+
+    ::SetWindowPos(hwnd_, nullptr, winX, winY, winW, winH, posFlags);
 
     EnableNeutralMicaWindow(hwnd_);
     ::DragAcceptFiles(hwnd_, TRUE);
@@ -349,6 +379,17 @@ void GuiWindow::Refresh() {
     if (IsVisible()) {
         ::InvalidateRect(hwnd_, nullptr, FALSE);
     }
+}
+
+void GuiWindow::InvalidateThumbnail(const std::wstring& id) {
+    if (!id.empty()) {
+        thumbCache_.erase(id);
+    } else {
+        thumbCache_.clear();
+    }
+    ++thumbEpoch_;
+    lastUiSignature_ = 0;
+    Refresh();
 }
 
 void GuiWindow::SetNotice(const std::wstring& text) {
@@ -421,13 +462,15 @@ bool GuiWindow::EnsureDeviceIndependentResources() {
         return true;
     };
 
-    return makeFmt(15.5f, DWRITE_FONT_WEIGHT_BOLD, titleFormat_, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true) &&
-           makeFmt(11.5f, DWRITE_FONT_WEIGHT_NORMAL, subtitleFormat_, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true) &&
+    return makeFmt(18.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, pageTitleFormat_, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true) &&
+           makeFmt(14.5f, DWRITE_FONT_WEIGHT_BOLD, titleFormat_, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true) &&
            makeFmt(13.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, sectionFormat_, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true) &&
-           makeFmt(12.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD, bodyFormat_, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true) &&
-           makeFmt(12.0f, DWRITE_FONT_WEIGHT_MEDIUM, switchFormat_, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true) &&
-           makeFmt(11.5f, DWRITE_FONT_WEIGHT_MEDIUM, smallFormat_, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER) &&
-           makeFmt(10.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, badgeFormat_, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true);
+           makeFmt(13.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, bodyFormat_, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true) &&
+           makeFmt(13.0f, DWRITE_FONT_WEIGHT_MEDIUM, switchFormat_, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true) &&
+           makeFmt(12.0f, DWRITE_FONT_WEIGHT_NORMAL, subtitleFormat_, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true) &&
+           makeFmt(12.0f, DWRITE_FONT_WEIGHT_MEDIUM, smallFormat_, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER) &&
+           makeFmt(12.0f, DWRITE_FONT_WEIGHT_MEDIUM, metaRightFormat_, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true) &&
+           makeFmt(11.0f, DWRITE_FONT_WEIGHT_MEDIUM, badgeFormat_, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true);
 }
 
 bool GuiWindow::EnsureRenderTarget() {
@@ -462,11 +505,34 @@ bool GuiWindow::EnsureRenderTarget() {
 
     dipWidth_ = static_cast<float>(pxW) * 96.0f / static_cast<float>(dpi_);
     dipHeight_ = static_cast<float>(pxH) * 96.0f / static_cast<float>(dpi_);
+
+    if (wicFactory_ && hInstance_) {
+        HICON hLogo = static_cast<HICON>(::LoadImageW(
+            hInstance_, MAKEINTRESOURCEW(IDI_APP_ICON), IMAGE_ICON, 64, 64, LR_DEFAULTCOLOR));
+        if (hLogo) {
+            ComPtr<IWICBitmap> wicBmp;
+            ComPtr<IWICFormatConverter> converter;
+            if (SUCCEEDED(wicFactory_->CreateBitmapFromHICON(hLogo, &wicBmp)) &&
+                SUCCEEDED(wicFactory_->CreateFormatConverter(&converter)) &&
+                SUCCEEDED(converter->Initialize(
+                    wicBmp.Get(),
+                    GUID_WICPixelFormat32bppPBGRA,
+                    WICBitmapDitherTypeNone,
+                    nullptr,
+                    0.0,
+                    WICBitmapPaletteTypeCustom))) {
+                static_cast<void>(renderTarget_->CreateBitmapFromWicBitmap(
+                    converter.Get(), nullptr, &brandLogoBitmap_));
+            }
+            ::DestroyIcon(hLogo);
+        }
+    }
     return true;
 }
 
 void GuiWindow::ReleaseAllD2dResources() {
     thumbCache_.clear();
+    brandLogoBitmap_.Reset();
     brush_.Reset();
     ambientBleedBrush_.Reset();
     thumbScrimBrush_.Reset();
@@ -475,12 +541,14 @@ void GuiWindow::ReleaseAllD2dResources() {
     cachedAmbientRgb_ = 0;
     dashedStroke_.Reset();
     renderTarget_.Reset();
+    pageTitleFormat_.Reset();
     titleFormat_.Reset();
     subtitleFormat_.Reset();
     sectionFormat_.Reset();
     bodyFormat_.Reset();
     switchFormat_.Reset();
     smallFormat_.Reset();
+    metaRightFormat_.Reset();
     badgeFormat_.Reset();
     wicFactory_.Reset();
     dwriteFactory_.Reset();
@@ -527,9 +595,12 @@ const GuiWindow::ThumbEntry* GuiWindow::GetOrLoadThumbnail(const std::wstring& i
     UINT tw = 0;
     UINT th = 0;
     if (SUCCEEDED(converter->GetSize(&tw, &th)) && tw > 0 && th > 0) {
-        std::vector<uint8_t> pixels(static_cast<size_t>(tw) * th * 4);
-        if (SUCCEEDED(converter->CopyPixels(nullptr, tw * 4, static_cast<UINT>(pixels.size()), pixels.data()))) {
-            entry.dominantRgb = ExtractDominantAccentColorRgb(pixels.data(), tw, th, tw * 4);
+        const uint64_t byteCount = static_cast<uint64_t>(tw) * static_cast<uint64_t>(th) * 4ULL;
+        if (byteCount <= 64ULL * 1024ULL * 1024ULL) {
+            std::vector<uint8_t> pixels(static_cast<size_t>(byteCount));
+            if (SUCCEEDED(converter->CopyPixels(nullptr, tw * 4, static_cast<UINT>(pixels.size()), pixels.data()))) {
+                entry.dominantRgb = ExtractDominantAccentColorRgb(pixels.data(), tw, th, tw * 4);
+            }
         }
     }
 
@@ -593,15 +664,16 @@ void GuiWindow::MeasureTextSize(
 uint64_t GuiWindow::ComputeUiSignature(const AppConfig& cfg, const RuntimeStatus& st) const noexcept {
     uint64_t h = 14695981039346656037ULL;
     h = HashWString(h, cfg.activeId);
+    h = HashWString(h, cfg.activeVideoPath);
     h = HashWString(h, selectedId_);
     h = HashWString(h, searchQuery_);
     h = HashWString(h, noticeText_);
+    h = HashCombine(h, thumbEpoch_);
     h = HashCombine(h, static_cast<uint64_t>(activeTab_));
     h = HashCombine(h, static_cast<uint64_t>(activeFilter_));
     h = HashCombine(h, searchFocused_ ? 1ULL : 0ULL);
     h = HashCombine(h, static_cast<uint64_t>(cfg.language));
     h = HashCombine(h, cfg.dynamicAccent ? 1ULL : 0ULL);
-    h = HashCombine(h, cfg.muted ? 1ULL : 0ULL);
     h = HashCombine(h, cfg.fillModeCrop ? 1ULL : 0ULL);
     h = HashCombine(h, cfg.library.size());
     for (const auto& item : cfg.library) {
@@ -626,7 +698,6 @@ uint64_t GuiWindow::ComputeUiSignature(const AppConfig& cfg, const RuntimeStatus
         (st.activeFileMissing ? (1ULL << 1) : 0ULL) |
         (st.mediaReady ? (1ULL << 2) : 0ULL) |
         (st.mediaError ? (1ULL << 3) : 0ULL) |
-        (st.userPaused ? (1ULL << 4) : 0ULL) |
         (st.fullscreenPaused ? (1ULL << 5) : 0ULL) |
         (st.batteryPaused ? (1ULL << 6) : 0ULL) |
         (st.sessionLocked ? (1ULL << 7) : 0ULL) |
@@ -636,6 +707,7 @@ uint64_t GuiWindow::ComputeUiSignature(const AppConfig& cfg, const RuntimeStatus
         (st.syncLockScreen ? (1ULL << 11) : 0ULL) |
         (st.serviceInstalled ? (1ULL << 12) : 0ULL);
     h = HashCombine(h, flags);
+    h = HashCombine(h, static_cast<uint64_t>(st.serviceState));
     h = HashCombine(h, static_cast<uint64_t>(st.fullscreenPauseScope));
     h = HashCombine(h, static_cast<uint64_t>(static_cast<int64_t>(st.targetMonitorIndex)));
     h = HashCombine(h, st.monitors.size());
@@ -648,41 +720,13 @@ uint64_t GuiWindow::ComputeUiSignature(const AppConfig& cfg, const RuntimeStatus
 }
 
 bool GuiWindow::ItemMatchesCurrentFilters(const WallpaperItem& item, const CardLayout* precomputed) const {
-    if (activeTab_ == SidebarTab::LiveVideo && item.IsStaticImage()) {
-        return false;
-    }
-    if (activeTab_ == SidebarTab::Favorites && !item.favorite) {
-        return false;
-    }
-
     switch (activeFilter_) {
-        case FilterPill::StaticOnly:
-            if (!item.IsStaticImage()) return false;
-            break;
         case FilterPill::LiveOnly:
             if (item.IsStaticImage()) return false;
             break;
-        case FilterPill::FourK: {
-            const bool meta4k = (item.width >= 3840 || item.height >= 2160);
-            const std::wstring low = ToLowerCopy(item.name);
-            const bool name4k = (precomputed && precomputed->title.find(L"4K") != std::wstring::npos) ||
-                                low.find(L"3840x2160") != std::wstring::npos ||
-                                low.find(L"4096x2160") != std::wstring::npos ||
-                                low.find(L"2160p") != std::wstring::npos;
-            if (!meta4k && !name4k) return false;
+        case FilterPill::StaticOnly:
+            if (!item.IsStaticImage()) return false;
             break;
-        }
-        case FilterPill::Ultrawide: {
-            const bool metaUw = item.width > 0 && item.height > 0 &&
-                                (static_cast<uint64_t>(item.width) * 9 > static_cast<uint64_t>(item.height) * 17);
-            const std::wstring low = ToLowerCopy(item.name);
-            const bool nameUw = low.find(L"3440x1440") != std::wstring::npos ||
-                                low.find(L"2560x1080") != std::wstring::npos ||
-                                low.find(L"5120x1440") != std::wstring::npos ||
-                                low.find(L"ultrawide") != std::wstring::npos;
-            if (!metaUw && !nameUw) return false;
-            break;
-        }
         case FilterPill::All:
         default:
             break;
@@ -702,7 +746,6 @@ bool GuiWindow::ItemMatchesCurrentFilters(const WallpaperItem& item, const CardL
 void GuiWindow::ComputeLayout(const AppConfig& cfg, const RuntimeStatus& st) {
     const UiStrings& str = GetUiStrings(cfg.language);
 
-    // Ensure valid selectedId_
     auto hasId = [&](const std::wstring& id) {
         return !id.empty() && std::any_of(cfg.library.begin(), cfg.library.end(), [&](const auto& it) {
             return it.id == id;
@@ -718,7 +761,6 @@ void GuiWindow::ComputeLayout(const AppConfig& cfg, const RuntimeStatus& st) {
         }
     }
 
-    // Resolve dynamic theme tokens from selected wallpaper
     uint32_t selectedDominantRgb = 0;
     if (!selectedId_.empty()) {
         for (const auto& item : cfg.library) {
@@ -736,74 +778,103 @@ void GuiWindow::ComputeLayout(const AppConfig& cfg, const RuntimeStatus& st) {
     }
     theme_ = ResolveThemeTokens(cfg.dynamicAccent, selectedDominantRgb);
 
-    // 1. 3-Pane Regions
+    const bool isGalleryTab = (activeTab_ == SidebarTab::Library);
+    showInspector_ = isGalleryTab;
+
+    // 1. Context-Aware Studio Regions
     sidebarRect_ = D2D1::RectF(0.0f, 0.0f, kSidebarWidth, dipHeight_);
-    inspectorRect_ = D2D1::RectF(dipWidth_ - kInspectorWidth, 0.0f, dipWidth_, dipHeight_);
-    centerRect_ = D2D1::RectF(kSidebarWidth, 0.0f, dipWidth_ - kInspectorWidth, dipHeight_);
+    inspectorRect_ = showInspector_
+        ? D2D1::RectF(dipWidth_ - kInspectorWidth, 0.0f, dipWidth_, dipHeight_)
+        : D2D1_RECT_F{};
+    centerRect_ = D2D1::RectF(
+        kSidebarWidth, 0.0f, showInspector_ ? inspectorRect_.left : dipWidth_, dipHeight_);
 
-    // Left Sidebar Nav (5 items + bottom VI|EN switch)
-    for (int i = 0; i < 5; ++i) {
-        const float y = 76.0f + static_cast<float>(i) * 42.0f;
-        navRects_[i] = D2D1::RectF(12.0f, y, kSidebarWidth - 12.0f, y + 36.0f);
-    }
-    const float langY1 = dipHeight_ - 14.0f;
-    const float langY0 = langY1 - 28.0f;
-    const float halfLangW = (kSidebarWidth - 28.0f - 4.0f) * 0.5f;
-    langViRect_ = D2D1::RectF(14.0f, langY0, 14.0f + halfLangW, langY1);
-    langEnRect_ = D2D1::RectF(14.0f + halfLangW + 4.0f, langY0, kSidebarWidth - 14.0f, langY1);
-
-    // Center Workspace Toolbar + Content
-    const float cPad = 20.0f;
-    const float cLeft = centerRect_.left + cPad;
-    const float cRight = centerRect_.right - cPad;
-
-    const float addW = 138.0f;
-    addBtnRect_ = D2D1::RectF(cRight - addW, 18.0f, cRight, 52.0f);
-    searchBoxRect_ = D2D1::RectF(cLeft, 18.0f, addBtnRect_.left - 10.0f, 52.0f);
-    searchClearRect_ = searchQuery_.empty()
-        ? D2D1_RECT_F{}
-        : D2D1::RectF(searchBoxRect_.right - 28.0f, searchBoxRect_.top + 4.0f, searchBoxRect_.right - 4.0f, searchBoxRect_.bottom - 4.0f);
-
-    const std::wstring_view filterLabels[5] = {
-        str.filterAll, str.filterStatic, str.filterLive, str.filter4k, str.filterUltrawide};
-    float chipX = cLeft;
-    for (int i = 0; i < 5; ++i) {
-        float tw = 0.0f;
-        float th = 0.0f;
-        MeasureTextSize(smallFormat_.Get(), filterLabels[i], 140.0f, 26.0f, tw, th);
-        const float w = std::clamp(std::ceil(tw) + 22.0f, 48.0f, 118.0f);
-        filterChipRects_[i] = D2D1::RectF(chipX, 62.0f, chipX + w, 88.0f);
-        chipX += w + 8.0f;
+    // Sidebar Navigation (3 clear non-overlapping tabs)
+    for (int i = 0; i < 3; ++i) {
+        const float y = 74.0f + static_cast<float>(i) * 44.0f;
+        navRects_[i] = D2D1::RectF(12.0f, y, kSidebarWidth - 12.0f, y + 38.0f);
     }
 
-    const bool isGalleryTab =
-        (activeTab_ == SidebarTab::AllWallpapers || activeTab_ == SidebarTab::LiveVideo || activeTab_ == SidebarTab::Favorites);
-    const float contentTop = isGalleryTab ? 100.0f : 78.0f;
-    contentAreaRect_ = D2D1::RectF(cLeft, contentTop, cRight, dipHeight_ - 16.0f);
+    // Sidebar Footer: Compact Now-Playing Status Card
+    const float npBottom = dipHeight_ - 12.0f;
+    const float npTop = npBottom - 52.0f;
+    nowPlayingCardRect_ = D2D1::RectF(12.0f, npTop, kSidebarWidth - 12.0f, npBottom);
+    nowPlayingThumbRect_ = D2D1::RectF(
+        nowPlayingCardRect_.left + 10.0f, npTop + 12.5f,
+        nowPlayingCardRect_.left + 58.0f, npTop + 39.5f);
 
-    // Populate Gallery Cards
+    // Clear tab-specific rects
     cards_.clear();
     monitorCards_.clear();
-    monAllBtnRect_ = {};
-    hasDropSlot_ = false;
-    dropSlotRect_ = {};
     emptyDropRect_ = {};
+    monModeSyncRect_ = {};
+    monModePerRect_ = {};
+    settingsStartupCardRect_ = {};
+    settingsSystemCardRect_ = {};
+    settingsAppearCardRect_ = {};
+    toggleBootRect_ = {};
+    toggleLockSyncRect_ = {};
+    toggleFullscreenRect_ = {};
+    fsScopeRowRect_ = {};
+    fsScopeActiveRect_ = {};
+    fsScopeAllRect_ = {};
+    fsMaxRowRect_ = {};
+    fsMaxOnlyRect_ = {};
+    fsMaxIncludeRect_ = {};
+    hasFullscreenSubRects_ = false;
+    toggleBatteryRect_ = {};
+    fitModeRowRect_ = {};
+    settingFitCropRect_ = {};
+    settingFitFitRect_ = {};
+    langRowRect_ = {};
+    settingsLangViRect_ = {};
+    settingsLangEnRect_ = {};
+    accentRowRect_ = {};
+    settingsAccentMonoRect_ = {};
+    settingsAccentDynamicRect_ = {};
+
+    const float cPad = 24.0f;
+    const float cLeft = centerRect_.left + cPad;
+    const float cRight = centerRect_.right - cPad;
+    const float cWidth = cRight - cLeft;
 
     if (isGalleryTab) {
+        const float addW = 118.0f;
+        const float searchW = std::clamp(cWidth * 0.39f, 175.0f, 250.0f);
+        addBtnRect_ = D2D1::RectF(cRight - addW, 20.0f, cRight, 54.0f);
+        searchBoxRect_ = D2D1::RectF(addBtnRect_.left - 10.0f - searchW, 20.0f, addBtnRect_.left - 10.0f, 54.0f);
+        searchClearRect_ = searchQuery_.empty()
+            ? D2D1_RECT_F{}
+            : D2D1::RectF(searchBoxRect_.right - 28.0f, searchBoxRect_.top + 4.0f, searchBoxRect_.right - 4.0f, searchBoxRect_.bottom - 4.0f);
+        pageTitleRect_ = D2D1::RectF(cLeft, 20.0f, searchBoxRect_.left - 12.0f, 54.0f);
+
+        const std::wstring_view filterLabels[3] = {
+            str.filterAll, str.filterLive, str.filterStatic};
+        float chipX = cLeft;
+        for (int i = 0; i < 3; ++i) {
+            float tw = 0.0f;
+            float th = 0.0f;
+            MeasureTextSize(smallFormat_.Get(), filterLabels[i], 140.0f, 28.0f, tw, th);
+            const float w = std::clamp(std::ceil(tw) + 24.0f, 54.0f, 120.0f);
+            filterChipRects_[i] = D2D1::RectF(chipX, 66.0f, chipX + w, 94.0f);
+            chipX += w + 8.0f;
+        }
+
+        contentAreaRect_ = D2D1::RectF(cLeft, 108.0f, cRight, dipHeight_ - 16.0f);
+
         const float areaW = (contentAreaRect_.right - contentAreaRect_.left) - 10.0f;
         const float gap = 14.0f;
-        const int cols = std::max(2, static_cast<int>(std::floor((areaW + gap) / (190.0f + gap))));
+        const int cols = std::max(2, static_cast<int>(std::floor((areaW + gap) / (196.0f + gap))));
         const float cardW = (areaW - gap * static_cast<float>(cols - 1)) / static_cast<float>(cols);
         const float thumbW = cardW - kCardPadding * 2.0f;
         const float thumbH = std::round(thumbW * 9.0f / 16.0f);
-        const float cardH = kCardPadding + thumbH + 30.0f;
+        const float cardH = kCardPadding + thumbH + 46.0f;
 
         std::vector<CardLayout> filtered;
         for (const auto& src : cfg.library) {
             CardLayout cl;
             cl.id = src.id;
             cl.thumbPath = src.thumbPath;
-            cl.favorite = src.favorite;
             cl.selected = (src.id == selectedId_);
             cl.mediaKind = src.IsStaticImage()
                 ? CardMediaKind::StaticImage
@@ -815,30 +886,8 @@ void GuiWindow::ComputeLayout(const AppConfig& cfg, const RuntimeStatus& st) {
                 continue;
             }
 
-            if (!resTier.empty() && src.fps > 0) {
-                cl.cornerBadge = resTier + L" \u2022 " + std::to_wstring(src.fps) + L"FPS";
-            } else if (!resTier.empty()) {
-                cl.cornerBadge = resTier;
-                if (src.IsStaticImage()) {
-                    cl.cornerBadge += L" \u2022 ";
-                    cl.cornerBadge += str.mediaStatic;
-                }
-            } else if (src.fps > 0) {
-                cl.cornerBadge = std::to_wstring(src.fps) + L"FPS";
-            } else if (cl.mediaKind == CardMediaKind::LivePhoto) {
-                cl.cornerBadge = L"LIVE";
-            } else {
-                cl.cornerBadge = cl.mediaKind == CardMediaKind::StaticImage
-                    ? std::wstring(str.mediaStatic)
-                    : std::wstring(str.mediaVideo);
-            }
-
-            {
-                float mw = 0.0f;
-                float mh = 0.0f;
-                MeasureTextSize(badgeFormat_.Get(), cl.cornerBadge, 140.0f, 18.0f, mw, mh);
-                cl.cornerBadgeW = std::clamp(std::ceil(mw) + 14.0f, 40.0f, 128.0f);
-            }
+            cl.isFileMissing = callbacks_.isWallpaperMissing ? callbacks_.isWallpaperMissing(cl.id) : false;
+            cl.subMeta = BuildCardSubtitle(src, resTier, cl.isFileMissing, str);
 
             if (!st.monitors.empty()) {
                 std::wstring monNums;
@@ -865,22 +914,18 @@ void GuiWindow::ComputeLayout(const AppConfig& cfg, const RuntimeStatus& st) {
                 float bw = 0.0f;
                 float bh = 0.0f;
                 MeasureTextSize(badgeFormat_.Get(), cl.statusBadge, 110.0f, 18.0f, bw, bh);
-                cl.statusBadgeW = std::clamp(std::ceil(bw) + 24.0f, 50.0f, 110.0f);
+                cl.statusBadgeW = std::clamp(std::ceil(bw) + 22.0f, 54.0f, 110.0f);
             }
 
             cl.dominantRgb = src.dominantColorRgb;
             if (const auto* thumb = GetOrLoadThumbnail(cl.id, cl.thumbPath)) {
                 if (cl.dominantRgb == 0) cl.dominantRgb = thumb->dominantRgb;
             }
-            cl.isFileMissing = callbacks_.isWallpaperMissing ? callbacks_.isWallpaperMissing(cl.id) : false;
             filtered.push_back(std::move(cl));
         }
 
         const int visibleCount = static_cast<int>(filtered.size());
-        hasDropSlot_ = (visibleCount > 0) && (activeTab_ == SidebarTab::AllWallpapers) &&
-                       (activeFilter_ == FilterPill::All) && searchQuery_.empty();
-        const int totalTiles = visibleCount + (hasDropSlot_ ? 1 : 0);
-        const int rows = totalTiles > 0 ? ((totalTiles + cols - 1) / cols) : 0;
+        const int rows = visibleCount > 0 ? ((visibleCount + cols - 1) / cols) : 0;
         const float totalContentH = rows > 0 ? (rows * cardH + (rows - 1) * gap) : 0.0f;
         const float viewH = contentAreaRect_.bottom - contentAreaRect_.top;
         maxScrollY_ = std::max(0.0f, totalContentH - viewH);
@@ -895,53 +940,61 @@ void GuiWindow::ComputeLayout(const AppConfig& cfg, const RuntimeStatus& st) {
             CardLayout& cl = filtered[static_cast<size_t>(i)];
             cl.cardRect = D2D1::RectF(x, y, x + cardW, y + cardH);
             cl.thumbRect = D2D1::RectF(x + kCardPadding, y + kCardPadding, x + cardW - kCardPadding, y + kCardPadding + thumbH);
-            cl.titleRect = D2D1::RectF(x + 10.0f, cl.thumbRect.bottom + 3.0f, x + cardW - 10.0f, y + cardH - 3.0f);
-            cl.favRect = D2D1::RectF(cl.thumbRect.right - 28.0f, cl.thumbRect.top + 6.0f, cl.thumbRect.right - 6.0f, cl.thumbRect.top + 28.0f);
+            cl.titleRect = D2D1::RectF(x + 10.0f, cl.thumbRect.bottom + 6.0f, x + cardW - 10.0f, cl.thumbRect.bottom + 26.0f);
+            cl.metaRect = D2D1::RectF(x + 10.0f, cl.thumbRect.bottom + 25.0f, x + cardW - 10.0f, y + cardH - 5.0f);
             cards_.push_back(std::move(cl));
         }
 
-        if (hasDropSlot_) {
-            const int r = visibleCount / cols;
-            const int c = visibleCount % cols;
-            const float x = contentAreaRect_.left + static_cast<float>(c) * (cardW + gap);
-            const float y = contentAreaRect_.top + static_cast<float>(r) * (cardH + gap) - scrollY_;
-            dropSlotRect_ = D2D1::RectF(x, y, x + cardW, y + cardH);
-        } else if (visibleCount == 0 && activeTab_ == SidebarTab::AllWallpapers && searchQuery_.empty() && activeFilter_ == FilterPill::All) {
+        if (visibleCount == 0 && activeTab_ == SidebarTab::Library && searchQuery_.empty() && activeFilter_ == FilterPill::All) {
             emptyDropRect_ = D2D1::RectF(
                 contentAreaRect_.left + 8.0f,
                 contentAreaRect_.top + 12.0f,
-                contentAreaRect_.right - 8.0f,
+                contentAreaRect_.right - 18.0f,
                 contentAreaRect_.bottom - 12.0f);
         }
     } else if (activeTab_ == SidebarTab::MonitorSetup) {
-        maxScrollY_ = 0.0f;
-        scrollY_ = 0.0f;
-        float allW = 0.0f;
-        float allH = 0.0f;
-        MeasureTextSize(smallFormat_.Get(), str.monApplyAllHint, 360.0f, 32.0f, allW, allH);
-        const float btnW = std::clamp(std::ceil(allW) + 28.0f, 180.0f, cRight - cLeft);
-        monAllBtnRect_ = D2D1::RectF(cLeft, 78.0f, cLeft + btnW, 110.0f);
+        const float colW = std::min(820.0f, cWidth);
+        const float colLeft = cLeft + (cWidth - colW) * 0.5f;
+        const float colRight = colLeft + colW;
+        pageTitleRect_ = D2D1::RectF(colLeft, 22.0f, colRight, 50.0f);
 
-        const float gridTop = 126.0f;
-        const float areaW = cRight - cLeft;
+        const bool multiMonitor = st.monitors.size() >= 2;
+        if (multiMonitor) {
+            const float segW = 200.0f;
+            monModeSyncRect_ = D2D1::RectF(colLeft, 88.0f, colLeft + segW, 122.0f);
+            monModePerRect_ = D2D1::RectF(colLeft + segW + 10.0f, 88.0f, colLeft + segW * 2.0f + 10.0f, 122.0f);
+        } else {
+            monModeSyncRect_ = {};
+            monModePerRect_ = {};
+        }
+
+        contentAreaRect_ = D2D1::RectF(colLeft, multiMonitor ? 158.0f : 92.0f, colRight, dipHeight_ - 16.0f);
+        const float areaW = (contentAreaRect_.right - contentAreaRect_.left) - 10.0f;
         const float gap = 16.0f;
         const int cols = st.monitors.size() <= 1 ? 1 : 2;
-        const float mCardW = cols == 1 ? std::min(380.0f, areaW) : (areaW - gap) * 0.5f;
+        const float mCardW = (cols == 1) ? std::min(440.0f, areaW) : (areaW - gap) * 0.5f;
         const float mThumbH = std::round((mCardW - 16.0f) * 9.0f / 16.0f);
-        const float mCardH = 8.0f + mThumbH + 46.0f;
+        const float mCardH = 8.0f + mThumbH + 54.0f;
 
+        const int rows = st.monitors.empty() ? 0 : (static_cast<int>(st.monitors.size()) + cols - 1) / cols;
+        const float totalH = rows > 0 ? (rows * mCardH + (rows - 1) * gap) : 0.0f;
+        const float viewH = contentAreaRect_.bottom - contentAreaRect_.top;
+        maxScrollY_ = std::max(0.0f, totalH - viewH);
+        scrollY_ = std::clamp(scrollY_, 0.0f, maxScrollY_);
+
+        const float startX = (cols == 1) ? (contentAreaRect_.left + (areaW - mCardW) * 0.5f) : contentAreaRect_.left;
         for (size_t i = 0; i < st.monitors.size(); ++i) {
             const int r = static_cast<int>(i) / cols;
             const int c = static_cast<int>(i) % cols;
-            const float x = cLeft + static_cast<float>(c) * (mCardW + gap);
-            const float y = gridTop + static_cast<float>(r) * (mCardH + gap);
+            const float x = startX + static_cast<float>(c) * (mCardW + gap);
+            const float y = contentAreaRect_.top + static_cast<float>(r) * (mCardH + gap) - scrollY_;
 
             MonitorCardLayout mcl;
             mcl.monitorIndex = static_cast<int>(i);
             mcl.cardRect = D2D1::RectF(x, y, x + mCardW, y + mCardH);
             mcl.thumbRect = D2D1::RectF(x + 8.0f, y + 8.0f, x + mCardW - 8.0f, y + 8.0f + mThumbH);
             mcl.isPrimary = st.monitors[i].isPrimary;
-            mcl.targetSelected = (st.targetMonitorIndex == static_cast<int>(i));
+            mcl.targetSelected = (st.monitors.size() <= 1) || (st.targetMonitorIndex == static_cast<int>(i));
             mcl.boundWallpaperId = st.monitors[i].activeWallpaperId;
             mcl.title = std::wstring(str.monitorPrefix) + std::to_wstring(i + 1);
             if (mcl.isPrimary) {
@@ -959,52 +1012,124 @@ void GuiWindow::ComputeLayout(const AppConfig& cfg, const RuntimeStatus& st) {
             }
             monitorCards_.push_back(std::move(mcl));
         }
-    } else if (activeTab_ == SidebarTab::Settings) {
-        maxScrollY_ = 0.0f;
-        scrollY_ = 0.0f;
+    } else {
+        // Settings tab (full width, centered readable column, vertical scroll)
+        const float colW = std::min(740.0f, cWidth);
+        const float colLeft = cLeft + (cWidth - colW) * 0.5f;
+        const float colRight = colLeft + colW;
+        pageTitleRect_ = D2D1::RectF(colLeft, 22.0f, colRight, 50.0f);
+        contentAreaRect_ = D2D1::RectF(colLeft, 86.0f, colRight, dipHeight_ - 16.0f);
 
-        // Appearance card rows
-        const float innerLeft = cLeft + 16.0f;
-        const float innerRight = cRight - 16.0f;
-        const float segW = std::min(190.0f, (innerRight - innerLeft - 16.0f) * 0.45f);
-        settingsLangViRect_ = D2D1::RectF(innerRight - segW * 2.0f - 8.0f, 114.0f, innerRight - segW - 8.0f, 146.0f);
-        settingsLangEnRect_ = D2D1::RectF(innerRight - segW, 114.0f, innerRight, 146.0f);
+        const float innerLeft = colLeft + 16.0f;
+        const float innerRight = colRight - 26.0f;
+        const float rowH = 58.0f;
+        const float subRowH = 52.0f;
+        const float rowGap = 8.0f;
+        const float segW = 132.0f;
+        const float segH = 30.0f;
 
-        settingsAccentMonoRect_ = D2D1::RectF(innerLeft, 184.0f, (innerLeft + innerRight - 10.0f) * 0.5f, 220.0f);
-        settingsAccentDynamicRect_ = D2D1::RectF((innerLeft + innerRight + 10.0f) * 0.5f, 184.0f, innerRight, 220.0f);
+        auto makeSegPair = [&](const D2D1_RECT_F& rowR, D2D1_RECT_F& leftOut, D2D1_RECT_F& rightOut) {
+            const float cy = (rowR.top + rowR.bottom) * 0.5f;
+            rightOut = D2D1::RectF(rowR.right - 12.0f - segW, cy - segH * 0.5f, rowR.right - 12.0f, cy + segH * 0.5f);
+            leftOut = D2D1::RectF(rightOut.left - 6.0f - segW, cy - segH * 0.5f, rightOut.left - 6.0f, cy + segH * 0.5f);
+        };
 
-        // System switches card
-        const float swTop = 284.0f;
-        const float swH = 38.0f;
-        const float swGap = 8.0f;
-        toggleBootRect_ = D2D1::RectF(innerLeft, swTop, innerRight, swTop + swH);
-        toggleFullscreenRect_ = D2D1::RectF(innerLeft, swTop + (swH + swGap), innerRight, swTop + (swH + swGap) + swH);
+        // Pass 1: Measure total content height at y0 = 0
+        float y = contentAreaRect_.top - scrollY_;
+        const float yStart = y;
+
+        // Card 1: Startup & Sync
+        const float c1Top = y;
+        y += 38.0f;
+        toggleBootRect_ = D2D1::RectF(innerLeft, y, innerRight, y + rowH);
+        y += rowH + rowGap;
+        toggleLockSyncRect_ = D2D1::RectF(innerLeft, y, innerRight, y + rowH);
+        y += rowH + 16.0f;
+        settingsStartupCardRect_ = D2D1::RectF(colLeft, c1Top, colRight - 10.0f, y);
+        y += 14.0f;
+
+        // Card 2: Performance & Scaling
+        const float c2Top = y;
+        y += 38.0f;
+        toggleFullscreenRect_ = D2D1::RectF(innerLeft, y, innerRight, y + rowH);
+        y += rowH + rowGap;
 
         hasFullscreenSubRects_ = st.pauseOnFullscreen;
         if (hasFullscreenSubRects_) {
-            const float chipY0 = toggleFullscreenRect_.bottom + 6.0f;
-            const float chipY1 = chipY0 + 28.0f;
-            const float chipW = (innerRight - innerLeft - 10.0f) * 0.5f;
-            fullscreenScopeRect_ = D2D1::RectF(innerLeft, chipY0, innerLeft + chipW, chipY1);
-            fullscreenMaximizedRect_ = D2D1::RectF(innerLeft + chipW + 10.0f, chipY0, innerRight, chipY1);
-        } else {
-            fullscreenScopeRect_ = {};
-            fullscreenMaximizedRect_ = {};
+            fsScopeRowRect_ = D2D1::RectF(innerLeft + 14.0f, y, innerRight, y + subRowH);
+            makeSegPair(fsScopeRowRect_, fsScopeActiveRect_, fsScopeAllRect_);
+            y += subRowH + rowGap;
+
+            fsMaxRowRect_ = D2D1::RectF(innerLeft + 14.0f, y, innerRight, y + subRowH);
+            makeSegPair(fsMaxRowRect_, fsMaxOnlyRect_, fsMaxIncludeRect_);
+            y += subRowH + rowGap;
         }
 
-        const float nextY = hasFullscreenSubRects_ ? (fullscreenScopeRect_.bottom + swGap) : (toggleFullscreenRect_.bottom + swGap);
-        toggleBatteryRect_ = D2D1::RectF(innerLeft, nextY, innerRight, nextY + swH);
-        toggleLockSyncRect_ = D2D1::RectF(innerLeft, nextY + swH + swGap, innerRight, nextY + swH * 2.0f + swGap);
+        toggleBatteryRect_ = D2D1::RectF(innerLeft, y, innerRight, y + rowH);
+        y += rowH + rowGap;
+        fitModeRowRect_ = D2D1::RectF(innerLeft, y, innerRight, y + rowH);
+        makeSegPair(fitModeRowRect_, settingFitCropRect_, settingFitFitRect_);
+        y += rowH + 16.0f;
+        settingsSystemCardRect_ = D2D1::RectF(colLeft, c2Top, colRight - 10.0f, y);
+        y += 14.0f;
+
+        // Card 3: Appearance & Language
+        const float c3Top = y;
+        y += 38.0f;
+        langRowRect_ = D2D1::RectF(innerLeft, y, innerRight, y + rowH);
+        makeSegPair(langRowRect_, settingsLangViRect_, settingsLangEnRect_);
+        y += rowH + rowGap;
+        accentRowRect_ = D2D1::RectF(innerLeft, y, innerRight, y + rowH);
+        makeSegPair(accentRowRect_, settingsAccentMonoRect_, settingsAccentDynamicRect_);
+        y += rowH + 16.0f;
+        settingsAppearCardRect_ = D2D1::RectF(colLeft, c3Top, colRight - 10.0f, y);
+
+        const float totalH = (y - yStart);
+        const float viewH = contentAreaRect_.bottom - contentAreaRect_.top;
+        const float nextMaxScroll = std::max(0.0f, totalH - viewH);
+        if (scrollY_ > nextMaxScroll) {
+            const float delta = scrollY_ - nextMaxScroll;
+            scrollY_ = nextMaxScroll;
+            auto shiftY = [delta](D2D1_RECT_F& r) {
+                r.top += delta;
+                r.bottom += delta;
+            };
+            shiftY(settingsStartupCardRect_);
+            shiftY(toggleBootRect_);
+            shiftY(toggleLockSyncRect_);
+            shiftY(settingsSystemCardRect_);
+            shiftY(toggleFullscreenRect_);
+            if (hasFullscreenSubRects_) {
+                shiftY(fsScopeRowRect_);
+                shiftY(fsScopeActiveRect_);
+                shiftY(fsScopeAllRect_);
+                shiftY(fsMaxRowRect_);
+                shiftY(fsMaxOnlyRect_);
+                shiftY(fsMaxIncludeRect_);
+            }
+            shiftY(toggleBatteryRect_);
+            shiftY(fitModeRowRect_);
+            shiftY(settingFitCropRect_);
+            shiftY(settingFitFitRect_);
+            shiftY(settingsAppearCardRect_);
+            shiftY(langRowRect_);
+            shiftY(settingsLangViRect_);
+            shiftY(settingsLangEnRect_);
+            shiftY(accentRowRect_);
+            shiftY(settingsAccentMonoRect_);
+            shiftY(settingsAccentDynamicRect_);
+        }
+        maxScrollY_ = nextMaxScroll;
     }
 
-    // Floating Notice Toast (center bottom inside content pane)
+    // Floating Notice Toast (center bottom inside active workspace)
     if (!noticeText_.empty()) {
-        const float maxBannerW = std::min(540.0f, (cRight - cLeft) - 16.0f);
+        const float maxBannerW = std::min(540.0f, cWidth - 16.0f);
         float tw = 0.0f;
         float th = 0.0f;
         MeasureTextSize(smallFormat_.Get(), noticeText_, maxBannerW - 36.0f, 50.0f, tw, th);
         const float bw = std::clamp(std::ceil(tw) + 36.0f, 180.0f, maxBannerW);
-        const float bh = std::clamp(std::ceil(th) + 14.0f, 32.0f, 52.0f);
+        const float bh = std::clamp(std::ceil(th) + 14.0f, 34.0f, 54.0f);
         const float bx = (centerRect_.left + centerRect_.right - bw) * 0.5f;
         const float by = dipHeight_ - bh - 20.0f;
         noticeRect_ = D2D1::RectF(bx, by, bx + bw, by + bh);
@@ -1012,40 +1137,45 @@ void GuiWindow::ComputeLayout(const AppConfig& cfg, const RuntimeStatus& st) {
         noticeRect_ = {};
     }
 
-    // 3. Right Preview Inspector (300px)
-    const float iPad = 16.0f;
-    const float iLeft = inspectorRect_.left + iPad;
-    const float iRight = inspectorRect_.right - iPad;
-    const float iWidth = iRight - iLeft;
-    const float prevH = std::round(iWidth * 9.0f / 16.0f);  // 268 * 9/16 = 151px
-    inspPreviewRect_ = D2D1::RectF(iLeft, 48.0f, iRight, 48.0f + prevH);
-
-    const float ctrlY0 = 330.0f;
-    const float halfCtrlW = (iWidth - 8.0f) * 0.5f;
-    inspPlayPauseRect_ = D2D1::RectF(iLeft, ctrlY0, iLeft + halfCtrlW, ctrlY0 + 30.0f);
-    inspMuteRect_ = D2D1::RectF(iLeft + halfCtrlW + 8.0f, ctrlY0, iRight, ctrlY0 + 30.0f);
-    inspFitCropRect_ = D2D1::RectF(iLeft, ctrlY0 + 38.0f, iRight, ctrlY0 + 68.0f);
-
+    // 3. Context-Aware Right Detail Panel (Library only)
     inspTargetRects_.clear();
-    if (st.monitors.size() >= 2) {
-        const size_t totalChips = 1 + std::min<size_t>(st.monitors.size(), 4);
-        const float chipGap = 6.0f;
-        const float chipW = (iWidth - chipGap * static_cast<float>(totalChips - 1)) / static_cast<float>(totalChips);
-        const float chipY0 = 428.0f;
-        for (size_t ci = 0; ci < totalChips; ++ci) {
-            const float x0 = iLeft + static_cast<float>(ci) * (chipW + chipGap);
-            inspTargetRects_.push_back(D2D1::RectF(x0, chipY0, x0 + chipW, chipY0 + 28.0f));
+    if (showInspector_) {
+        const float iPad = 16.0f;
+        const float iLeft = inspectorRect_.left + iPad;
+        const float iRight = inspectorRect_.right - iPad;
+        const float iWidth = iRight - iLeft;
+        const float prevH = std::round(iWidth * 9.0f / 16.0f);
+        inspPreviewRect_ = D2D1::RectF(iLeft, 50.0f, iRight, 50.0f + prevH);
+
+        float iy = inspPreviewRect_.bottom + 60.0f;
+        inspMetaCardRect_ = D2D1::RectF(iLeft, iy, iRight, iy + 90.0f);
+        iy = inspMetaCardRect_.bottom + 12.0f;
+
+        if (st.monitors.size() >= 2) {
+            inspTargetLabelY_ = iy;
+            iy += 20.0f;
+            const size_t totalChips = 1 + std::min<size_t>(st.monitors.size(), 4);
+            const float chipGap = 6.0f;
+            const float chipW = (iWidth - chipGap * static_cast<float>(totalChips - 1)) / static_cast<float>(totalChips);
+            for (size_t ci = 0; ci < totalChips; ++ci) {
+                const float x0 = iLeft + static_cast<float>(ci) * (chipW + chipGap);
+                inspTargetRects_.push_back(D2D1::RectF(x0, iy, x0 + chipW, iy + 28.0f));
+            }
         }
+
+        const float applyY1 = dipHeight_ - 16.0f;
+        const float applyY0 = applyY1 - 38.0f;
+        inspApplyRect_ = D2D1::RectF(iLeft, applyY0, iRight, applyY1);
+
+        const float delY1 = applyY0 - 8.0f;
+        const float delY0 = delY1 - 32.0f;
+        inspDeleteRect_ = D2D1::RectF(iLeft, delY0, iRight, delY1);
+    } else {
+        inspPreviewRect_ = {};
+        inspMetaCardRect_ = {};
+        inspDeleteRect_ = {};
+        inspApplyRect_ = {};
     }
-
-    const float applyY1 = dipHeight_ - 16.0f;
-    const float applyY0 = applyY1 - 40.0f;
-    inspApplyRect_ = D2D1::RectF(iLeft, applyY0, iRight, applyY1);
-
-    const float secY1 = applyY0 - 8.0f;
-    const float secY0 = secY1 - 32.0f;
-    inspFavRect_ = D2D1::RectF(iLeft, secY0, iLeft + halfCtrlW, secY1);
-    inspDeleteRect_ = D2D1::RectF(iLeft + halfCtrlW + 8.0f, secY0, iRight, secY1);
 }
 
 void GuiWindow::UpdateBackdropBrushes(uint32_t ambientRgb) {
@@ -1083,8 +1213,8 @@ void GuiWindow::UpdateBackdropBrushes(uint32_t ambientRgb) {
     {
         const D2D1_GRADIENT_STOP stops[] = {
             {0.0f, HexColor(kBgDarkGlassRgb, 0.0f)},
-            {0.60f, HexColor(kBgDarkGlassRgb, 0.14f)},
-            {1.0f, HexColor(kBgDarkGlassRgb, 0.58f)}
+            {0.65f, HexColor(kBgDarkGlassRgb, 0.08f)},
+            {1.0f, HexColor(kBgDarkGlassRgb, 0.36f)}
         };
         ComPtr<ID2D1GradientStopCollection> coll;
         if (SUCCEEDED(renderTarget_->CreateGradientStopCollection(stops, 3, &coll)) && coll) {
@@ -1108,7 +1238,7 @@ void GuiWindow::DrawNavIcon(int tabIndex, const D2D1_RECT_F& iconRect, uint32_t 
     const float cy = (iconRect.top + iconRect.bottom) * 0.5f;
 
     switch (tabIndex) {
-        case 0: {  // 2x2 grid (All Wallpapers)
+        case 0: {  // 2x2 grid (Library)
             const float cell = w * 0.36f;
             const float gap = w * 0.14f;
             const float x0 = cx - cell - gap * 0.5f;
@@ -1123,32 +1253,14 @@ void GuiWindow::DrawNavIcon(int tabIndex, const D2D1_RECT_F& iconRect, uint32_t 
             }
             break;
         }
-        case 1: {  // Play box (Live / Video)
-            renderTarget_->DrawRoundedRectangle(D2D1::RoundedRect(iconRect, 3.0f, 3.0f), brush_.Get(), 1.3f);
-            ComPtr<ID2D1PathGeometry> tri;
-            ComPtr<ID2D1GeometrySink> sink;
-            if (SUCCEEDED(d2dFactory_->CreatePathGeometry(&tri)) && SUCCEEDED(tri->Open(&sink))) {
-                sink->BeginFigure(D2D1::Point2F(cx - 2.0f, cy - 3.5f), D2D1_FIGURE_BEGIN_FILLED);
-                sink->AddLine(D2D1::Point2F(cx + 3.5f, cy));
-                sink->AddLine(D2D1::Point2F(cx - 2.0f, cy + 3.5f));
-                sink->EndFigure(D2D1_FIGURE_END_CLOSED);
-                sink->Close();
-                renderTarget_->FillGeometry(tri.Get(), brush_.Get());
-            }
-            break;
-        }
-        case 2: {  // Heart (Favorites)
-            DrawHeartIcon(iconRect, false, rgb, alpha);
-            break;
-        }
-        case 3: {  // Monitor Setup
+        case 1: {  // Monitor Setup
             const D2D1_RECT_F scr = D2D1::RectF(iconRect.left, iconRect.top + 1.0f, iconRect.right, iconRect.bottom - 3.0f);
             renderTarget_->DrawRoundedRectangle(D2D1::RoundedRect(scr, 2.0f, 2.0f), brush_.Get(), 1.3f);
             renderTarget_->DrawLine(D2D1::Point2F(cx, scr.bottom), D2D1::Point2F(cx, iconRect.bottom), brush_.Get(), 1.3f);
             renderTarget_->DrawLine(D2D1::Point2F(cx - 4.0f, iconRect.bottom), D2D1::Point2F(cx + 4.0f, iconRect.bottom), brush_.Get(), 1.3f);
             break;
         }
-        case 4:
+        case 2:
         default: {  // Settings sliders
             for (int r = 0; r < 2; ++r) {
                 const float y = iconRect.top + h * (r == 0 ? 0.30f : 0.72f);
@@ -1158,48 +1270,6 @@ void GuiWindow::DrawNavIcon(int tabIndex, const D2D1_RECT_F& iconRect, uint32_t 
             }
             break;
         }
-    }
-}
-
-void GuiWindow::DrawHeartIcon(const D2D1_RECT_F& rect, bool filled, uint32_t rgb, float alpha) {
-    if (!d2dFactory_) return;
-    const float w = rect.right - rect.left;
-    const float h = rect.bottom - rect.top;
-    const float cx = (rect.left + rect.right) * 0.5f;
-    const float top = rect.top + h * 0.16f;
-    const float bot = rect.bottom - h * 0.10f;
-
-    ComPtr<ID2D1PathGeometry> path;
-    ComPtr<ID2D1GeometrySink> sink;
-    if (FAILED(d2dFactory_->CreatePathGeometry(&path)) || FAILED(path->Open(&sink))) {
-        return;
-    }
-
-    sink->BeginFigure(D2D1::Point2F(cx, top + h * 0.18f), filled ? D2D1_FIGURE_BEGIN_FILLED : D2D1_FIGURE_BEGIN_HOLLOW);
-    sink->AddBezier(D2D1::BezierSegment(
-        D2D1::Point2F(cx - w * 0.18f, top - h * 0.08f),
-        D2D1::Point2F(rect.left + w * 0.02f, top + h * 0.18f),
-        D2D1::Point2F(rect.left + w * 0.10f, top + h * 0.42f)));
-    sink->AddBezier(D2D1::BezierSegment(
-        D2D1::Point2F(rect.left + w * 0.18f, top + h * 0.62f),
-        D2D1::Point2F(cx - w * 0.10f, bot - h * 0.08f),
-        D2D1::Point2F(cx, bot)));
-    sink->AddBezier(D2D1::BezierSegment(
-        D2D1::Point2F(cx + w * 0.10f, bot - h * 0.08f),
-        D2D1::Point2F(rect.right - w * 0.18f, top + h * 0.62f),
-        D2D1::Point2F(rect.right - w * 0.10f, top + h * 0.42f)));
-    sink->AddBezier(D2D1::BezierSegment(
-        D2D1::Point2F(rect.right - w * 0.02f, top + h * 0.18f),
-        D2D1::Point2F(cx + w * 0.18f, top - h * 0.08f),
-        D2D1::Point2F(cx, top + h * 0.18f)));
-    sink->EndFigure(D2D1_FIGURE_END_CLOSED);
-    sink->Close();
-
-    brush_->SetColor(HexColor(rgb, alpha));
-    if (filled) {
-        renderTarget_->FillGeometry(path.Get(), brush_.Get());
-    } else {
-        renderTarget_->DrawGeometry(path.Get(), brush_.Get(), 1.35f);
     }
 }
 
@@ -1231,35 +1301,115 @@ void GuiWindow::DrawThumbnailFilled(const D2D1_RECT_F& rect, float radius, const
     }
 }
 
-void GuiWindow::DrawSwitchRow(const D2D1_RECT_F& rowRect, std::wstring_view title, bool checked, bool hovered) {
-    brush_->SetColor(HexColor(hovered ? theme_.bgElevated : theme_.bgCanvas, hovered ? 0.90f : 0.72f));
+void GuiWindow::DrawSwitchRow(
+    const D2D1_RECT_F& rowRect,
+    std::wstring_view title,
+    std::wstring_view desc,
+    bool checked,
+    bool hovered,
+    bool highlightWarning) {
+
+    brush_->SetColor(HexColor(hovered ? theme_.bgElevated : theme_.bgCanvas, hovered ? 0.92f : 0.65f));
     renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(rowRect, kControlRadius, kControlRadius), brush_.Get());
     brush_->SetColor(HexColor(theme_.borderHairlineRgb, hovered ? kBorderStrongAlpha : theme_.borderHairlineAlpha));
     renderTarget_->DrawRoundedRectangle(D2D1::RoundedRect(rowRect, kControlRadius, kControlRadius), brush_.Get(), 1.0f);
 
-    const float pillW = 34.0f;
-    const float pillH = 18.0f;
+    const float pillW = 38.0f;
+    const float pillH = 20.0f;
     const D2D1_RECT_F pillRect = D2D1::RectF(
-        rowRect.right - 12.0f - pillW,
+        rowRect.right - 14.0f - pillW,
         (rowRect.top + rowRect.bottom - pillH) * 0.5f,
-        rowRect.right - 12.0f,
+        rowRect.right - 14.0f,
         (rowRect.top + rowRect.bottom + pillH) * 0.5f);
 
-    const D2D1_RECT_F labelRect = D2D1::RectF(rowRect.left + 12.0f, rowRect.top, pillRect.left - 8.0f, rowRect.bottom);
-    brush_->SetColor(HexColor(checked ? theme_.textPrimary : theme_.textSecondary));
-    renderTarget_->DrawTextW(
-        title.data(), static_cast<UINT32>(title.size()),
-        switchFormat_.Get(), labelRect, brush_.Get());
+    const float textRight = pillRect.left - 12.0f;
+    const float midY = (rowRect.top + rowRect.bottom) * 0.5f;
+    if (desc.empty()) {
+        brush_->SetColor(HexColor(checked ? theme_.textPrimary : theme_.textSecondary));
+        renderTarget_->DrawTextW(
+            title.data(), static_cast<UINT32>(title.size()),
+            switchFormat_.Get(),
+            D2D1::RectF(rowRect.left + 14.0f, rowRect.top, textRight, rowRect.bottom),
+            brush_.Get());
+    } else {
+        brush_->SetColor(HexColor(theme_.textPrimary));
+        renderTarget_->DrawTextW(
+            title.data(), static_cast<UINT32>(title.size()),
+            switchFormat_.Get(),
+            D2D1::RectF(rowRect.left + 14.0f, rowRect.top + 8.0f, textRight, midY + 1.0f),
+            brush_.Get());
+        brush_->SetColor(HexColor(highlightWarning ? kStatusPausedRgb : theme_.textSecondary));
+        renderTarget_->DrawTextW(
+            desc.data(), static_cast<UINT32>(desc.size()),
+            badgeFormat_.Get(),
+            D2D1::RectF(rowRect.left + 14.0f, midY + 1.0f, textRight, rowRect.bottom - 7.0f),
+            brush_.Get());
+    }
 
     brush_->SetColor(HexColor(checked ? theme_.accentPrimary : theme_.bgElevated));
     renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(pillRect, pillH * 0.5f, pillH * 0.5f), brush_.Get());
     brush_->SetColor(HexColor(theme_.borderHairlineRgb, theme_.borderHairlineAlpha));
     renderTarget_->DrawRoundedRectangle(D2D1::RoundedRect(pillRect, pillH * 0.5f, pillH * 0.5f), brush_.Get(), 1.0f);
 
-    const float knobCx = checked ? (pillRect.right - 9.0f) : (pillRect.left + 9.0f);
+    const float knobCx = checked ? (pillRect.right - 10.0f) : (pillRect.left + 10.0f);
     const float knobCy = (pillRect.top + pillRect.bottom) * 0.5f;
     brush_->SetColor(HexColor(checked ? theme_.accentOnPrimary : theme_.textPrimary));
-    renderTarget_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(knobCx, knobCy), 6.2f, 6.2f), brush_.Get());
+    renderTarget_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(knobCx, knobCy), 6.8f, 6.8f), brush_.Get());
+}
+
+void GuiWindow::DrawSegmentPairRow(
+    const D2D1_RECT_F& rowRect,
+    std::wstring_view title,
+    std::wstring_view desc,
+    const D2D1_RECT_F& leftRect,
+    std::wstring_view leftLabel,
+    const D2D1_RECT_F& rightRect,
+    std::wstring_view rightLabel,
+    bool leftSelected,
+    HitTarget leftTarget,
+    HitTarget rightTarget) {
+
+    brush_->SetColor(HexColor(theme_.bgCanvas, 0.65f));
+    renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(rowRect, kControlRadius, kControlRadius), brush_.Get());
+    brush_->SetColor(HexColor(theme_.borderHairlineRgb, theme_.borderHairlineAlpha));
+    renderTarget_->DrawRoundedRectangle(D2D1::RoundedRect(rowRect, kControlRadius, kControlRadius), brush_.Get(), 1.0f);
+
+    const float textRight = leftRect.left - 12.0f;
+    const float midY = (rowRect.top + rowRect.bottom) * 0.5f;
+    if (desc.empty()) {
+        brush_->SetColor(HexColor(theme_.textPrimary));
+        renderTarget_->DrawTextW(
+            title.data(), static_cast<UINT32>(title.size()),
+            switchFormat_.Get(),
+            D2D1::RectF(rowRect.left + 14.0f, rowRect.top, textRight, rowRect.bottom),
+            brush_.Get());
+    } else {
+        brush_->SetColor(HexColor(theme_.textPrimary));
+        renderTarget_->DrawTextW(
+            title.data(), static_cast<UINT32>(title.size()),
+            switchFormat_.Get(),
+            D2D1::RectF(rowRect.left + 14.0f, rowRect.top + 8.0f, textRight, midY + 1.0f),
+            brush_.Get());
+        brush_->SetColor(HexColor(theme_.textSecondary));
+        renderTarget_->DrawTextW(
+            desc.data(), static_cast<UINT32>(desc.size()),
+            badgeFormat_.Get(),
+            D2D1::RectF(rowRect.left + 14.0f, midY + 1.0f, textRight, rowRect.bottom - 7.0f),
+            brush_.Get());
+    }
+
+    auto drawSeg = [&](const D2D1_RECT_F& r, std::wstring_view lbl, bool selected, bool hovered) {
+        brush_->SetColor(HexColor(selected ? theme_.accentPrimary : (hovered ? theme_.bgElevated : theme_.bgSurface)));
+        renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(r, kPillRadius, kPillRadius), brush_.Get());
+        if (!selected) {
+            brush_->SetColor(HexColor(theme_.borderHairlineRgb, hovered ? kBorderStrongAlpha : theme_.borderHairlineAlpha));
+            renderTarget_->DrawRoundedRectangle(D2D1::RoundedRect(r, kPillRadius, kPillRadius), brush_.Get(), 1.0f);
+        }
+        brush_->SetColor(HexColor(selected ? theme_.accentOnPrimary : (hovered ? theme_.textPrimary : theme_.textSecondary)));
+        renderTarget_->DrawTextW(lbl.data(), static_cast<UINT32>(lbl.size()), smallFormat_.Get(), r, brush_.Get());
+    };
+    drawSeg(leftRect, leftLabel, leftSelected, hoverTarget_ == leftTarget);
+    drawSeg(rightRect, rightLabel, !leftSelected, hoverTarget_ == rightTarget);
 }
 
 void GuiWindow::DrawSidebar(const RuntimeStatus& st, const AppConfig& cfg, const UiStrings& str) {
@@ -1269,7 +1419,6 @@ void GuiWindow::DrawSidebar(const RuntimeStatus& st, const AppConfig& cfg, const
     brush_->SetColor(HexColor(theme_.bgSidebar, kBgSidebarFrostedAlpha));
     renderTarget_->FillRectangle(sidebarRect_, brush_.Get());
 
-    // Hairline right divider
     brush_->SetColor(HexColor(theme_.borderHairlineRgb, theme_.borderHairlineAlpha));
     renderTarget_->DrawLine(
         D2D1::Point2F(sidebarRect_.right, 0.0f),
@@ -1277,25 +1426,17 @@ void GuiWindow::DrawSidebar(const RuntimeStatus& st, const AppConfig& cfg, const
         brush_.Get(),
         1.0f);
 
-    // Top Brand Header (Lucascape prism badge)
-    const D2D1_RECT_F brandBadge = D2D1::RectF(16.0f, 22.0f, 38.0f, 44.0f);
-    brush_->SetColor(HexColor(theme_.bgSurface));
-    renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(brandBadge, 6.0f, 6.0f), brush_.Get());
-    brush_->SetColor(HexColor(theme_.borderHairlineRgb, kBorderStrongAlpha));
-    renderTarget_->DrawRoundedRectangle(D2D1::RoundedRect(brandBadge, 6.0f, 6.0f), brush_.Get(), 1.0f);
-    {
-        ComPtr<ID2D1PathGeometry> prism;
-        ComPtr<ID2D1GeometrySink> sink;
-        if (SUCCEEDED(d2dFactory_->CreatePathGeometry(&prism)) && SUCCEEDED(prism->Open(&sink))) {
-            sink->BeginFigure(D2D1::Point2F(27.0f, 26.5f), D2D1_FIGURE_BEGIN_HOLLOW);
-            sink->AddLine(D2D1::Point2F(32.8f, 37.5f));
-            sink->AddLine(D2D1::Point2F(21.2f, 37.5f));
-            sink->EndFigure(D2D1_FIGURE_END_CLOSED);
-            sink->Close();
-            brush_->SetColor(HexColor(theme_.accentPrimary));
-            renderTarget_->DrawGeometry(prism.Get(), brush_.Get(), 1.4f);
-        }
-        renderTarget_->DrawLine(D2D1::Point2F(20.5f, 25.0f), D2D1::Point2F(31.5f, 39.5f), brush_.Get(), 1.1f);
+    // Top Brand Header
+    const D2D1_RECT_F brandBadge = D2D1::RectF(15.0f, 20.0f, 39.0f, 44.0f);
+    if (brandLogoBitmap_) {
+        renderTarget_->DrawBitmap(
+            brandLogoBitmap_.Get(),
+            brandBadge,
+            1.0f,
+            D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+    } else {
+        brush_->SetColor(HexColor(theme_.accentPrimary));
+        renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(brandBadge, 6.0f, 6.0f), brush_.Get());
     }
 
     brush_->SetColor(HexColor(theme_.textPrimary));
@@ -1305,10 +1446,10 @@ void GuiWindow::DrawSidebar(const RuntimeStatus& st, const AppConfig& cfg, const
         D2D1::RectF(46.0f, 18.0f, kSidebarWidth - 12.0f, 48.0f),
         brush_.Get());
 
-    // Navigation items
-    const std::wstring_view navLabels[5] = {
-        str.navAllWallpapers, str.navLiveVideo, str.navFavorites, str.navMonitorSetup, str.navSettings};
-    for (int i = 0; i < 5; ++i) {
+    // 3 Navigation Items
+    const std::wstring_view navLabels[3] = {
+        str.navLibrary, str.navMonitorSetup, str.navSettings};
+    for (int i = 0; i < 3; ++i) {
         const bool isActive = (static_cast<int>(activeTab_) == i);
         const bool isHovered = (hoverTarget_ == HitTarget::NavItem && hoverItemIdx_ == i);
         const D2D1_RECT_F& nr = navRects_[i];
@@ -1328,7 +1469,7 @@ void GuiWindow::DrawSidebar(const RuntimeStatus& st, const AppConfig& cfg, const
         }
 
         const uint32_t fg = isActive ? theme_.textPrimary : (isHovered ? theme_.textPrimary : theme_.textSecondary);
-        DrawNavIcon(i, D2D1::RectF(nr.left + 12.0f, nr.top + 11.0f, nr.left + 26.0f, nr.bottom - 11.0f),
+        DrawNavIcon(i, D2D1::RectF(nr.left + 12.0f, nr.top + 12.0f, nr.left + 26.0f, nr.bottom - 12.0f),
                     isActive ? theme_.accentPrimary : fg, 1.0f);
 
         brush_->SetColor(HexColor(fg));
@@ -1339,37 +1480,67 @@ void GuiWindow::DrawSidebar(const RuntimeStatus& st, const AppConfig& cfg, const
             brush_.Get());
     }
 
-    // Sidebar Bottom Footer: Status + Quick VI | EN selector
-    const float divY = dipHeight_ - 82.0f;
+    // Sidebar Footer: Global Now-Playing Mini-Deck
+    const float divY = nowPlayingCardRect_.top - 10.0f;
     brush_->SetColor(HexColor(theme_.borderHairlineRgb, theme_.borderHairlineAlpha));
     renderTarget_->DrawLine(D2D1::Point2F(14.0f, divY), D2D1::Point2F(kSidebarWidth - 14.0f, divY), brush_.Get(), 1.0f);
+
+    const bool npHovered = (hoverTarget_ == HitTarget::NowPlayingCard);
+    brush_->SetColor(HexColor(npHovered ? theme_.bgElevated : theme_.bgSurface));
+    renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(nowPlayingCardRect_, kControlRadius, kControlRadius), brush_.Get());
+    brush_->SetColor(HexColor(theme_.borderHairlineRgb, npHovered ? kBorderStrongAlpha : theme_.borderHairlineAlpha));
+    renderTarget_->DrawRoundedRectangle(D2D1::RoundedRect(nowPlayingCardRect_, kControlRadius, kControlRadius), brush_.Get(), 1.0f);
+
+    const WallpaperItem* activeItem = nullptr;
+    for (const auto& item : cfg.library) {
+        if (item.id == cfg.activeId) {
+            activeItem = &item;
+            break;
+        }
+    }
+    const ThumbEntry* activeThumb = activeItem ? GetOrLoadThumbnail(activeItem->id, activeItem->thumbPath) : nullptr;
+    DrawThumbnailFilled(nowPlayingThumbRect_, 4.0f, activeThumb, /*drawScrim=*/false);
+    brush_->SetColor(HexColor(theme_.borderHairlineRgb, theme_.borderHairlineAlpha));
+    renderTarget_->DrawRoundedRectangle(D2D1::RoundedRect(nowPlayingThumbRect_, 4.0f, 4.0f), brush_.Get(), 1.0f);
+
+    std::wstring activeTitle(str.nowPlayingEmpty);
+    if (activeItem) {
+        std::wstring dummyTier;
+        FormatCardDisplayInfo(activeItem->name, activeItem->width, activeItem->height, activeTitle, dummyTier);
+    }
+    brush_->SetColor(HexColor(activeItem ? theme_.textPrimary : theme_.textMuted));
+    renderTarget_->DrawTextW(
+        activeTitle.c_str(), static_cast<UINT32>(activeTitle.size()),
+        subtitleFormat_.Get(),
+        D2D1::RectF(nowPlayingThumbRect_.right + 8.0f, nowPlayingCardRect_.top + 9.0f, nowPlayingCardRect_.right - 8.0f, nowPlayingCardRect_.top + 26.0f),
+        brush_.Get());
 
     std::wstring_view stText;
     uint32_t stRgb = 0;
     ResolveStatusDisplay(st, str, stText, stRgb);
+    const float dotX = nowPlayingThumbRect_.right + 12.0f;
+    const float dotY = nowPlayingCardRect_.top + 35.0f;
     brush_->SetColor(HexColor(stRgb));
-    renderTarget_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(22.0f, divY + 20.0f), 3.5f, 3.5f), brush_.Get());
+    renderTarget_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(dotX, dotY), 3.2f, 3.2f), brush_.Get());
     brush_->SetColor(HexColor(theme_.textSecondary));
     renderTarget_->DrawTextW(
         stText.data(), static_cast<UINT32>(stText.size()),
-        subtitleFormat_.Get(),
-        D2D1::RectF(32.0f, divY + 8.0f, kSidebarWidth - 14.0f, divY + 32.0f),
+        badgeFormat_.Get(),
+        D2D1::RectF(dotX + 7.0f, nowPlayingCardRect_.top + 27.0f, nowPlayingCardRect_.right - 8.0f, nowPlayingCardRect_.top + 43.0f),
         brush_.Get());
-
-    auto drawLangChip = [&](const D2D1_RECT_F& r, std::wstring_view lbl, bool selected, bool hovered) {
-        brush_->SetColor(HexColor(selected ? theme_.accentPrimary : (hovered ? theme_.bgElevated : theme_.bgSurface)));
-        renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(r, kPillRadius, kPillRadius), brush_.Get());
-        brush_->SetColor(HexColor(theme_.borderHairlineRgb, theme_.borderHairlineAlpha));
-        renderTarget_->DrawRoundedRectangle(D2D1::RoundedRect(r, kPillRadius, kPillRadius), brush_.Get(), 1.0f);
-        brush_->SetColor(HexColor(selected ? theme_.accentOnPrimary : theme_.textSecondary));
-        renderTarget_->DrawTextW(lbl.data(), static_cast<UINT32>(lbl.size()), smallFormat_.Get(), r, brush_.Get());
-    };
-    drawLangChip(langViRect_, L"Ti\u1ebfng Vi\u1ec7t", cfg.language == AppLanguage::Vietnamese, hoverTarget_ == HitTarget::LangVi);
-    drawLangChip(langEnRect_, L"English", cfg.language == AppLanguage::English, hoverTarget_ == HitTarget::LangEn);
 }
 
 void GuiWindow::DrawToolbar(const ui_tokens::UiStrings& str, size_t visibleCount) {
-    // Search Bar (#222226 surface + hairline or accent focus border)
+    // View title + count
+    const std::wstring titleWithCount =
+        std::wstring(str.navLibrary) +
+        L" (" + std::to_wstring(visibleCount) + L")";
+    brush_->SetColor(HexColor(theme_.textPrimary));
+    renderTarget_->DrawTextW(
+        titleWithCount.c_str(), static_cast<UINT32>(titleWithCount.size()),
+        pageTitleFormat_.Get(), pageTitleRect_, brush_.Get());
+
+    // Search Bar
     const bool sHover = (hoverTarget_ == HitTarget::SearchBox);
     brush_->SetColor(HexColor(sHover ? theme_.bgElevated : theme_.bgSurface));
     renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(searchBoxRect_, kControlRadius, kControlRadius), brush_.Get());
@@ -1381,15 +1552,14 @@ void GuiWindow::DrawToolbar(const ui_tokens::UiStrings& str, size_t visibleCount
         renderTarget_->DrawRoundedRectangle(D2D1::RoundedRect(searchBoxRect_, kControlRadius, kControlRadius), brush_.Get(), 1.0f);
     }
 
-    // Search glass vector icon
-    const float sx = searchBoxRect_.left + 16.0f;
+    const float sx = searchBoxRect_.left + 15.0f;
     const float sy = (searchBoxRect_.top + searchBoxRect_.bottom) * 0.5f - 1.0f;
     brush_->SetColor(HexColor(searchFocused_ ? theme_.textPrimary : theme_.textSecondary));
     renderTarget_->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(sx, sy), 4.8f, 4.8f), brush_.Get(), 1.3f);
     renderTarget_->DrawLine(D2D1::Point2F(sx + 3.4f, sy + 3.4f), D2D1::Point2F(sx + 6.8f, sy + 6.8f), brush_.Get(), 1.4f);
 
     const float textRight = searchQuery_.empty() ? (searchBoxRect_.right - 12.0f) : (searchClearRect_.left - 4.0f);
-    const D2D1_RECT_F sTextRect = D2D1::RectF(searchBoxRect_.left + 32.0f, searchBoxRect_.top, textRight, searchBoxRect_.bottom);
+    const D2D1_RECT_F sTextRect = D2D1::RectF(searchBoxRect_.left + 30.0f, searchBoxRect_.top, textRight, searchBoxRect_.bottom);
     const std::wstring_view dispText = searchQuery_.empty() ? str.searchPlaceholder : std::wstring_view(searchQuery_);
     brush_->SetColor(HexColor(searchQuery_.empty() ? theme_.textMuted : theme_.textPrimary));
     renderTarget_->DrawTextW(dispText.data(), static_cast<UINT32>(dispText.size()), subtitleFormat_.Get(), sTextRect, brush_.Get());
@@ -1414,7 +1584,7 @@ void GuiWindow::DrawToolbar(const ui_tokens::UiStrings& str, size_t visibleCount
         renderTarget_->DrawLine(D2D1::Point2F(cx + 4.0f, cy - 4.0f), D2D1::Point2F(cx - 4.0f, cy + 4.0f), brush_.Get(), 1.4f);
     }
 
-    // + Add Wallpaper button
+    // + Add Media Button
     const bool addHovered = (hoverTarget_ == HitTarget::AddBtn);
     brush_->SetColor(HexColor(addHovered ? theme_.bgElevated : theme_.bgSurface));
     renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(addBtnRect_, kControlRadius, kControlRadius), brush_.Get());
@@ -1423,32 +1593,21 @@ void GuiWindow::DrawToolbar(const ui_tokens::UiStrings& str, size_t visibleCount
     brush_->SetColor(HexColor(theme_.textPrimary));
     renderTarget_->DrawTextW(str.addWallpaper.data(), static_cast<UINT32>(str.addWallpaper.size()), smallFormat_.Get(), addBtnRect_, brush_.Get());
 
-    // Filter Pills row (#222226 bg)
-    const std::wstring_view filterLabels[5] = {
-        str.filterAll, str.filterStatic, str.filterLive, str.filter4k, str.filterUltrawide};
-    for (int i = 0; i < 5; ++i) {
+    // Filter Pills Row
+    const std::wstring_view filterLabels[3] = {
+        str.filterAll, str.filterLive, str.filterStatic};
+    for (int i = 0; i < 3; ++i) {
         const bool selected = (static_cast<int>(activeFilter_) == i);
         const bool hovered = (hoverTarget_ == HitTarget::FilterChip && hoverItemIdx_ == i);
         const D2D1_RECT_F& fr = filterChipRects_[i];
         brush_->SetColor(HexColor(selected ? theme_.accentPrimary : (hovered ? theme_.bgElevated : theme_.bgSurface)));
         renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(fr, kPillRadius, kPillRadius), brush_.Get());
-        brush_->SetColor(HexColor(theme_.borderHairlineRgb, selected ? 0.0f : theme_.borderHairlineAlpha));
         if (!selected) {
+            brush_->SetColor(HexColor(theme_.borderHairlineRgb, hovered ? kBorderStrongAlpha : theme_.borderHairlineAlpha));
             renderTarget_->DrawRoundedRectangle(D2D1::RoundedRect(fr, kPillRadius, kPillRadius), brush_.Get(), 1.0f);
         }
         brush_->SetColor(HexColor(selected ? theme_.accentOnPrimary : (hovered ? theme_.textPrimary : theme_.textSecondary)));
         renderTarget_->DrawTextW(filterLabels[i].data(), static_cast<UINT32>(filterLabels[i].size()), smallFormat_.Get(), fr, brush_.Get());
-    }
-
-    // Subtle right count indicator
-    if (filterChipRects_[4].right + 44.0f < centerRect_.right - 20.0f) {
-        const std::wstring countStr = std::to_wstring(visibleCount);
-        brush_->SetColor(HexColor(theme_.textMuted));
-        renderTarget_->DrawTextW(
-            countStr.c_str(), static_cast<UINT32>(countStr.size()),
-            badgeFormat_.Get(),
-            D2D1::RectF(centerRect_.right - 60.0f, 62.0f, centerRect_.right - 20.0f, 88.0f),
-            brush_.Get());
     }
 }
 
@@ -1476,7 +1635,7 @@ void GuiWindow::DrawGallery(const ui_tokens::UiStrings& str) {
             renderTarget_->DrawTextW(
                 str.emptyLibrary.data(), static_cast<UINT32>(str.emptyLibrary.size()),
                 smallFormat_.Get(),
-                D2D1::RectF(emptyDropRect_.left + 28.0f, cy + 30.0f, emptyDropRect_.right - 28.0f, cy + 90.0f),
+                D2D1::RectF(emptyDropRect_.left + 28.0f, cy + 30.0f, emptyDropRect_.right - 28.0f, cy + 96.0f),
                 brush_.Get());
         } else {
             brush_->SetColor(HexColor(theme_.textSecondary));
@@ -1491,19 +1650,19 @@ void GuiWindow::DrawGallery(const ui_tokens::UiStrings& str) {
                 continue;
             }
 
-            const bool hovered = (hoverItemIdx_ == i && (hoverTarget_ == HitTarget::Card || hoverTarget_ == HitTarget::CardFavorite));
+            const bool hovered = (hoverItemIdx_ == i && hoverTarget_ == HitTarget::Card);
             brush_->SetColor(HexColor(hovered ? theme_.bgElevated : theme_.bgSurface));
             renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(card.cardRect, kCardRadius, kCardRadius), brush_.Get());
 
             const ThumbEntry* thumb = GetOrLoadThumbnail(card.id, card.thumbPath);
             DrawThumbnailFilled(card.thumbRect, 7.0f, thumb, /*drawScrim=*/true);
 
-            // Top-left Active desktop status pill (dark glass + green dot)
+            // Top-left Active desktop pill (only when active)
             if (card.activeDesktop && !card.statusBadge.empty()) {
                 const D2D1_RECT_F badgeR = D2D1::RectF(
                     card.thumbRect.left + 6.0f, card.thumbRect.top + 6.0f,
                     card.thumbRect.left + 6.0f + card.statusBadgeW, card.thumbRect.top + 24.0f);
-                brush_->SetColor(HexColor(kBgDarkGlassRgb, 0.78f));
+                brush_->SetColor(HexColor(kBgDarkGlassRgb, 0.80f));
                 renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(badgeR, 5.0f, 5.0f), brush_.Get());
                 brush_->SetColor(HexColor(kStatusActiveRgb));
                 renderTarget_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(badgeR.left + 9.0f, (badgeR.top + badgeR.bottom) * 0.5f), 2.8f, 2.8f), brush_.Get());
@@ -1515,36 +1674,17 @@ void GuiWindow::DrawGallery(const ui_tokens::UiStrings& str) {
                     brush_.Get());
             }
 
-            // Top-right Favorite button (visible when favorited or card hovered)
-            if (card.favorite || hovered || card.selected) {
-                const bool favHover = (hoverTarget_ == HitTarget::CardFavorite && hoverItemIdx_ == i);
-                brush_->SetColor(HexColor(kBgDarkGlassRgb, favHover ? 0.90f : 0.72f));
-                renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(card.favRect, 6.0f, 6.0f), brush_.Get());
-                DrawHeartIcon(
-                    D2D1::RectF(card.favRect.left + 5.0f, card.favRect.top + 5.0f, card.favRect.right - 5.0f, card.favRect.bottom - 5.0f),
-                    card.favorite,
-                    card.favorite ? kFavoriteHeartRgb : theme_.textPrimary,
-                    1.0f);
-            }
+            // Card Footer: Clean Title + Calm Metadata Line (outside thumbnail artwork)
+            brush_->SetColor(HexColor(theme_.textPrimary));
+            renderTarget_->DrawTextW(
+                card.title.c_str(), static_cast<UINT32>(card.title.size()),
+                bodyFormat_.Get(), card.titleRect, brush_.Get());
 
-            // Bottom-right Dark Glass Metadata Badge (e.g., 4K • 60FPS / Missing)
-            const std::wstring& brLabel = card.isFileMissing ? std::wstring(str.missingFileBadge) : card.cornerBadge;
-            const float brW = card.isFileMissing ? 64.0f : card.cornerBadgeW;
-            const D2D1_RECT_F brRect = D2D1::RectF(
-                card.thumbRect.right - 6.0f - brW, card.thumbRect.bottom - 24.0f,
-                card.thumbRect.right - 6.0f, card.thumbRect.bottom - 6.0f);
-            brush_->SetColor(HexColor(card.isFileMissing ? kStatusErrorRgb : kBgDarkGlassRgb, card.isFileMissing ? 0.90f : kBgDarkGlassAlpha));
-            renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(brRect, 5.0f, 5.0f), brush_.Get());
-            brush_->SetColor(HexColor(theme_.borderHairlineRgb, 0.12f));
-            renderTarget_->DrawRoundedRectangle(D2D1::RoundedRect(brRect, 5.0f, 5.0f), brush_.Get(), 1.0f);
-            brush_->SetColor(HexColor(card.isFileMissing ? theme_.textPrimary : theme_.textSecondary));
-            renderTarget_->DrawTextW(brLabel.c_str(), static_cast<UINT32>(brLabel.size()), badgeFormat_.Get(), brRect, brush_.Get());
+            brush_->SetColor(HexColor(card.isFileMissing ? kStatusErrorRgb : theme_.textSecondary));
+            renderTarget_->DrawTextW(
+                card.subMeta.c_str(), static_cast<UINT32>(card.subMeta.size()),
+                badgeFormat_.Get(), card.metaRect, brush_.Get());
 
-            // Card Title
-            brush_->SetColor(HexColor(card.selected ? theme_.textPrimary : (hovered ? theme_.textPrimary : theme_.textSecondary)));
-            renderTarget_->DrawTextW(card.title.c_str(), static_cast<UINT32>(card.title.size()), bodyFormat_.Get(), card.titleRect, brush_.Get());
-
-            // 2px Crisp Active Ring (--accent-primary) when selected, else hairline border
             if (card.selected) {
                 brush_->SetColor(HexColor(theme_.accentPrimary));
                 renderTarget_->DrawRoundedRectangle(D2D1::RoundedRect(card.cardRect, kCardRadius, kCardRadius), brush_.Get(), kActiveRingWidth);
@@ -1553,29 +1693,10 @@ void GuiWindow::DrawGallery(const ui_tokens::UiStrings& str) {
                 renderTarget_->DrawRoundedRectangle(D2D1::RoundedRect(card.cardRect, kCardRadius, kCardRadius), brush_.Get(), 1.0f);
             }
         }
-
-        if (hasDropSlot_ && dropSlotRect_.bottom >= contentAreaRect_.top && dropSlotRect_.top <= contentAreaRect_.bottom) {
-            const bool slotHover = (hoverTarget_ == HitTarget::DropSlot);
-            brush_->SetColor(HexColor(slotHover ? theme_.bgElevated : theme_.bgSurface, 0.55f));
-            renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(dropSlotRect_, kCardRadius, kCardRadius), brush_.Get());
-            brush_->SetColor(HexColor(slotHover ? theme_.accentPrimary : theme_.borderHairlineRgb, slotHover ? 0.8f : kBorderStrongAlpha));
-            renderTarget_->DrawRoundedRectangle(D2D1::RoundedRect(dropSlotRect_, kCardRadius, kCardRadius), brush_.Get(), 1.3f, dashedStroke_.Get());
-            const float cx = (dropSlotRect_.left + dropSlotRect_.right) * 0.5f;
-            const float cy = (dropSlotRect_.top + dropSlotRect_.bottom) * 0.5f - 10.0f;
-            brush_->SetColor(HexColor(theme_.textSecondary));
-            renderTarget_->DrawLine(D2D1::Point2F(cx - 7.0f, cy), D2D1::Point2F(cx + 7.0f, cy), brush_.Get(), 1.8f);
-            renderTarget_->DrawLine(D2D1::Point2F(cx, cy - 7.0f), D2D1::Point2F(cx, cy + 7.0f), brush_.Get(), 1.8f);
-            renderTarget_->DrawTextW(
-                str.dropSlotHint.data(), static_cast<UINT32>(str.dropSlotHint.size()),
-                smallFormat_.Get(),
-                D2D1::RectF(dropSlotRect_.left + 8.0f, cy + 16.0f, dropSlotRect_.right - 8.0f, dropSlotRect_.bottom - 8.0f),
-                brush_.Get());
-        }
     }
 
     renderTarget_->PopAxisAlignedClip();
 
-    // Subtle Scrollbar
     if (maxScrollY_ > 1.0f) {
         const float trackH = contentAreaRect_.bottom - contentAreaRect_.top;
         const float thumbH = std::max(30.0f, trackH * (trackH / (trackH + maxScrollY_)));
@@ -1586,30 +1707,43 @@ void GuiWindow::DrawGallery(const ui_tokens::UiStrings& str) {
     }
 }
 
-void GuiWindow::DrawMonitorSetup(const RuntimeStatus& st, const ui_tokens::UiStrings& str) {
-    const float cLeft = centerRect_.left + 20.0f;
-    const float cRight = centerRect_.right - 20.0f;
+void GuiWindow::DrawMonitorSetup(const AppConfig& cfg, const RuntimeStatus& st, const ui_tokens::UiStrings& str) {
+    const float colLeft = pageTitleRect_.left;
+    const float colRight = pageTitleRect_.right;
 
     brush_->SetColor(HexColor(theme_.textPrimary));
-    renderTarget_->DrawTextW(str.monTitle.data(), static_cast<UINT32>(str.monTitle.size()), titleFormat_.Get(),
-                             D2D1::RectF(cLeft, 20.0f, cRight, 44.0f), brush_.Get());
+    renderTarget_->DrawTextW(str.monTitle.data(), static_cast<UINT32>(str.monTitle.size()), pageTitleFormat_.Get(), pageTitleRect_, brush_.Get());
     brush_->SetColor(HexColor(theme_.textSecondary));
     renderTarget_->DrawTextW(str.monSubtitle.data(), static_cast<UINT32>(str.monSubtitle.size()), subtitleFormat_.Get(),
-                             D2D1::RectF(cLeft, 44.0f, cRight, 66.0f), brush_.Get());
+                             D2D1::RectF(colLeft, 52.0f, colRight, 74.0f), brush_.Get());
 
-    const bool allSel = (st.targetMonitorIndex < 0);
-    const bool allHover = (hoverTarget_ == HitTarget::MonTargetAll);
-    brush_->SetColor(HexColor(allSel ? theme_.accentPrimary : (allHover ? theme_.bgElevated : theme_.bgSurface)));
-    renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(monAllBtnRect_, kControlRadius, kControlRadius), brush_.Get());
-    if (!allSel) {
-        brush_->SetColor(HexColor(theme_.borderHairlineRgb, theme_.borderHairlineAlpha));
-        renderTarget_->DrawRoundedRectangle(D2D1::RoundedRect(monAllBtnRect_, kControlRadius, kControlRadius), brush_.Get(), 1.0f);
+    if (st.monitors.size() >= 2) {
+        const bool syncTarget = (st.targetMonitorIndex < 0);
+        const bool perTarget = !syncTarget || (cfg.multiMonitorMode == MultiMonitorMode::PerMonitor);
+        auto drawModeBtn = [&](const D2D1_RECT_F& r, std::wstring_view lbl, bool selected, bool hovered) {
+            brush_->SetColor(HexColor(selected ? theme_.accentPrimary : (hovered ? theme_.bgElevated : theme_.bgSurface)));
+            renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(r, kControlRadius, kControlRadius), brush_.Get());
+            if (!selected) {
+                brush_->SetColor(HexColor(theme_.borderHairlineRgb, hovered ? kBorderStrongAlpha : theme_.borderHairlineAlpha));
+                renderTarget_->DrawRoundedRectangle(D2D1::RoundedRect(r, kControlRadius, kControlRadius), brush_.Get(), 1.0f);
+            }
+            brush_->SetColor(HexColor(selected ? theme_.accentOnPrimary : theme_.textPrimary));
+            renderTarget_->DrawTextW(lbl.data(), static_cast<UINT32>(lbl.size()), smallFormat_.Get(), r, brush_.Get());
+        };
+        drawModeBtn(monModeSyncRect_, str.monModeSync, syncTarget, hoverTarget_ == HitTarget::MonModeSync);
+        drawModeBtn(monModePerRect_, str.monModePer, !syncTarget && perTarget, hoverTarget_ == HitTarget::MonModePer);
+
+        brush_->SetColor(HexColor(theme_.textMuted));
+        renderTarget_->DrawTextW(str.monTip.data(), static_cast<UINT32>(str.monTip.size()), subtitleFormat_.Get(),
+                                 D2D1::RectF(colLeft, 130.0f, colRight, 150.0f), brush_.Get());
     }
-    brush_->SetColor(HexColor(allSel ? theme_.accentOnPrimary : theme_.textPrimary));
-    renderTarget_->DrawTextW(str.monApplyAllHint.data(), static_cast<UINT32>(str.monApplyAllHint.size()), smallFormat_.Get(), monAllBtnRect_, brush_.Get());
 
+    renderTarget_->PushAxisAlignedClip(contentAreaRect_, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
     for (size_t i = 0; i < monitorCards_.size(); ++i) {
         const auto& mc = monitorCards_[i];
+        if (mc.cardRect.bottom < contentAreaRect_.top || mc.cardRect.top > contentAreaRect_.bottom) {
+            continue;
+        }
         const bool hovered = (hoverTarget_ == HitTarget::MonTargetCard && hoverItemIdx_ == static_cast<int>(i));
         brush_->SetColor(HexColor(hovered ? theme_.bgElevated : theme_.bgSurface));
         renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(mc.cardRect, kCardRadius, kCardRadius), brush_.Get());
@@ -1619,11 +1753,11 @@ void GuiWindow::DrawMonitorSetup(const RuntimeStatus& st, const ui_tokens::UiStr
 
         brush_->SetColor(HexColor(theme_.textPrimary));
         renderTarget_->DrawTextW(mc.title.c_str(), static_cast<UINT32>(mc.title.size()), bodyFormat_.Get(),
-                                 D2D1::RectF(mc.cardRect.left + 12.0f, mc.thumbRect.bottom + 4.0f, mc.cardRect.right - 12.0f, mc.thumbRect.bottom + 24.0f),
+                                 D2D1::RectF(mc.cardRect.left + 12.0f, mc.thumbRect.bottom + 8.0f, mc.cardRect.right - 12.0f, mc.thumbRect.bottom + 28.0f),
                                  brush_.Get());
         brush_->SetColor(HexColor(theme_.textSecondary));
         renderTarget_->DrawTextW(mc.boundName.c_str(), static_cast<UINT32>(mc.boundName.size()), subtitleFormat_.Get(),
-                                 D2D1::RectF(mc.cardRect.left + 12.0f, mc.thumbRect.bottom + 24.0f, mc.cardRect.right - 12.0f, mc.cardRect.bottom - 4.0f),
+                                 D2D1::RectF(mc.cardRect.left + 12.0f, mc.thumbRect.bottom + 28.0f, mc.cardRect.right - 12.0f, mc.cardRect.bottom - 6.0f),
                                  brush_.Get());
 
         if (mc.targetSelected) {
@@ -1634,76 +1768,121 @@ void GuiWindow::DrawMonitorSetup(const RuntimeStatus& st, const ui_tokens::UiStr
             renderTarget_->DrawRoundedRectangle(D2D1::RoundedRect(mc.cardRect, kCardRadius, kCardRadius), brush_.Get(), 1.0f);
         }
     }
+    renderTarget_->PopAxisAlignedClip();
+
+    if (maxScrollY_ > 1.0f) {
+        const float trackH = contentAreaRect_.bottom - contentAreaRect_.top;
+        const float thumbH = std::max(30.0f, trackH * (trackH / (trackH + maxScrollY_)));
+        const float thumbY = contentAreaRect_.top + (scrollY_ / maxScrollY_) * (trackH - thumbH);
+        const D2D1_RECT_F sb = D2D1::RectF(contentAreaRect_.right - 4.0f, thumbY, contentAreaRect_.right, thumbY + thumbH);
+        brush_->SetColor(HexColor(theme_.borderHairlineRgb, 0.22f));
+        renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(sb, 2.0f, 2.0f), brush_.Get());
+    }
 }
 
 void GuiWindow::DrawSettings(const RuntimeStatus& st, const AppConfig& cfg, const ui_tokens::UiStrings& str) {
-    const float cLeft = centerRect_.left + 20.0f;
-    const float cRight = centerRect_.right - 20.0f;
+    const float colLeft = pageTitleRect_.left;
+    const float colRight = pageTitleRect_.right;
 
     brush_->SetColor(HexColor(theme_.textPrimary));
-    renderTarget_->DrawTextW(str.settingsTitle.data(), static_cast<UINT32>(str.settingsTitle.size()), titleFormat_.Get(),
-                             D2D1::RectF(cLeft, 20.0f, cRight, 48.0f), brush_.Get());
-
-    // Section 1: Appearance & Language Card
-    const D2D1_RECT_F appCard = D2D1::RectF(cLeft, 68.0f, cRight, 236.0f);
-    brush_->SetColor(HexColor(theme_.bgSurface));
-    renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(appCard, kCardRadius, kCardRadius), brush_.Get());
-    brush_->SetColor(HexColor(theme_.borderHairlineRgb, theme_.borderHairlineAlpha));
-    renderTarget_->DrawRoundedRectangle(D2D1::RoundedRect(appCard, kCardRadius, kCardRadius), brush_.Get(), 1.0f);
-
+    renderTarget_->DrawTextW(str.settingsTitle.data(), static_cast<UINT32>(str.settingsTitle.size()), pageTitleFormat_.Get(), pageTitleRect_, brush_.Get());
     brush_->SetColor(HexColor(theme_.textSecondary));
-    renderTarget_->DrawTextW(str.settingsAppearance.data(), static_cast<UINT32>(str.settingsAppearance.size()), subtitleFormat_.Get(),
-                             D2D1::RectF(cLeft + 16.0f, 80.0f, cRight - 16.0f, 102.0f), brush_.Get());
-    brush_->SetColor(HexColor(theme_.textPrimary));
-    renderTarget_->DrawTextW(str.settingsLanguage.data(), static_cast<UINT32>(str.settingsLanguage.size()), bodyFormat_.Get(),
-                             D2D1::RectF(cLeft + 16.0f, 114.0f, settingsLangViRect_.left - 12.0f, 146.0f), brush_.Get());
+    renderTarget_->DrawTextW(str.settingsSubtitle.data(), static_cast<UINT32>(str.settingsSubtitle.size()), subtitleFormat_.Get(),
+                             D2D1::RectF(colLeft, 52.0f, colRight, 74.0f), brush_.Get());
 
-    auto drawSeg = [&](const D2D1_RECT_F& r, std::wstring_view lbl, bool selected, bool hovered) {
-        brush_->SetColor(HexColor(selected ? theme_.accentPrimary : (hovered ? theme_.bgElevated : theme_.bgCanvas)));
-        renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(r, kControlRadius, kControlRadius), brush_.Get());
-        if (!selected) {
-            brush_->SetColor(HexColor(theme_.borderHairlineRgb, theme_.borderHairlineAlpha));
-            renderTarget_->DrawRoundedRectangle(D2D1::RoundedRect(r, kControlRadius, kControlRadius), brush_.Get(), 1.0f);
-        }
-        brush_->SetColor(HexColor(selected ? theme_.accentOnPrimary : theme_.textPrimary));
-        renderTarget_->DrawTextW(lbl.data(), static_cast<UINT32>(lbl.size()), smallFormat_.Get(), r, brush_.Get());
+    renderTarget_->PushAxisAlignedClip(contentAreaRect_, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+
+    auto drawSectionCard = [&](const D2D1_RECT_F& cardR, std::wstring_view heading) {
+        brush_->SetColor(HexColor(theme_.bgSurface));
+        renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(cardR, kCardRadius, kCardRadius), brush_.Get());
+        brush_->SetColor(HexColor(theme_.borderHairlineRgb, theme_.borderHairlineAlpha));
+        renderTarget_->DrawRoundedRectangle(D2D1::RoundedRect(cardR, kCardRadius, kCardRadius), brush_.Get(), 1.0f);
+        brush_->SetColor(HexColor(theme_.textSecondary));
+        renderTarget_->DrawTextW(
+            heading.data(), static_cast<UINT32>(heading.size()),
+            bodyFormat_.Get(),
+            D2D1::RectF(cardR.left + 16.0f, cardR.top + 10.0f, cardR.right - 16.0f, cardR.top + 32.0f),
+            brush_.Get());
     };
-    drawSeg(settingsLangViRect_, L"Ti\u1ebfng Vi\u1ec7t", cfg.language == AppLanguage::Vietnamese, hoverTarget_ == HitTarget::LangVi);
-    drawSeg(settingsLangEnRect_, L"English", cfg.language == AppLanguage::English, hoverTarget_ == HitTarget::LangEn);
 
-    brush_->SetColor(HexColor(theme_.textPrimary));
-    renderTarget_->DrawTextW(str.settingsAccent.data(), static_cast<UINT32>(str.settingsAccent.size()), bodyFormat_.Get(),
-                             D2D1::RectF(cLeft + 16.0f, 154.0f, cRight - 16.0f, 178.0f), brush_.Get());
-    drawSeg(settingsAccentMonoRect_, str.accentMonochrome, !cfg.dynamicAccent, hoverTarget_ == HitTarget::SettingAccentMono);
-    drawSeg(settingsAccentDynamicRect_, str.accentDynamic, cfg.dynamicAccent, hoverTarget_ == HitTarget::SettingAccentDynamic);
-
-    // Section 2: System & Power Card
-    const float sysBot = toggleLockSyncRect_.bottom + 16.0f;
-    const D2D1_RECT_F sysCard = D2D1::RectF(cLeft, 248.0f, cRight, sysBot);
-    brush_->SetColor(HexColor(theme_.bgSurface));
-    renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(sysCard, kCardRadius, kCardRadius), brush_.Get());
-    brush_->SetColor(HexColor(theme_.borderHairlineRgb, theme_.borderHairlineAlpha));
-    renderTarget_->DrawRoundedRectangle(D2D1::RoundedRect(sysCard, kCardRadius, kCardRadius), brush_.Get(), 1.0f);
-
-    brush_->SetColor(HexColor(theme_.textSecondary));
-    renderTarget_->DrawTextW(str.settingsSystem.data(), static_cast<UINT32>(str.settingsSystem.size()), subtitleFormat_.Get(),
-                             D2D1::RectF(cLeft + 16.0f, 256.0f, cRight - 16.0f, 276.0f), brush_.Get());
-
-    DrawSwitchRow(toggleBootRect_, str.toggleAutoStart, st.serviceInstalled, hoverTarget_ == HitTarget::ToggleInstantBoot);
-    DrawSwitchRow(toggleFullscreenRect_, str.toggleAutoPauseFs, st.pauseOnFullscreen, hoverTarget_ == HitTarget::ToggleFullscreenPause);
-    if (hasFullscreenSubRects_) {
-        const std::wstring_view scLbl = (st.fullscreenPauseScope == FullscreenPauseScope::PerMonitor)
-            ? str.scopePerMonitor
-            : str.scopeAllMonitors;
-        const std::wstring_view mxLbl = st.pauseOnMaximized ? str.includeMaximized : str.onlyTrueFullscreen;
-        drawSeg(fullscreenScopeRect_, scLbl, false, hoverTarget_ == HitTarget::ToggleFullscreenScope);
-        drawSeg(fullscreenMaximizedRect_, mxLbl, st.pauseOnMaximized, hoverTarget_ == HitTarget::TogglePauseMaximized);
+    // Card 1: Startup & Sync
+    drawSectionCard(settingsStartupCardRect_, str.settingsStartup);
+    std::wstring_view bootDesc = str.descAutoStartOff;
+    bool bootWarning = false;
+    if (st.serviceState == ServiceRegistrationState::Healthy) {
+        bootDesc = str.descAutoStartOk;
+    } else if (st.serviceState == ServiceRegistrationState::NeedsRepair) {
+        bootDesc = str.descAutoStartRepair;
+        bootWarning = true;
     }
-    DrawSwitchRow(toggleBatteryRect_, str.togglePauseBattery, st.pauseOnBattery, hoverTarget_ == HitTarget::ToggleBatteryPause);
-    DrawSwitchRow(toggleLockSyncRect_, str.toggleSyncLockScreen, st.syncLockScreen, hoverTarget_ == HitTarget::ToggleSyncLockScreen);
+    DrawSwitchRow(
+        toggleBootRect_, str.toggleAutoStart, bootDesc,
+        st.serviceInstalled, hoverTarget_ == HitTarget::ToggleInstantBoot, bootWarning);
+    DrawSwitchRow(
+        toggleLockSyncRect_, str.toggleSyncLockScreen, str.descSyncLockScreen,
+        st.syncLockScreen, hoverTarget_ == HitTarget::ToggleSyncLockScreen);
+
+    // Card 2: Performance & Scaling
+    drawSectionCard(settingsSystemCardRect_, str.settingsSystem);
+    DrawSwitchRow(
+        toggleFullscreenRect_, str.toggleAutoPauseFs, str.descAutoPauseFs,
+        st.pauseOnFullscreen, hoverTarget_ == HitTarget::ToggleFullscreenPause);
+    if (hasFullscreenSubRects_) {
+        DrawSegmentPairRow(
+            fsScopeRowRect_, str.labelFsScope, {},
+            fsScopeActiveRect_, str.scopePerMonitor,
+            fsScopeAllRect_, str.scopeAllMonitors,
+            st.fullscreenPauseScope == FullscreenPauseScope::PerMonitor,
+            HitTarget::FullscreenScopeActive, HitTarget::FullscreenScopeAll);
+        DrawSegmentPairRow(
+            fsMaxRowRect_, str.labelFsMaximized, {},
+            fsMaxOnlyRect_, str.onlyTrueFullscreen,
+            fsMaxIncludeRect_, str.includeMaximized,
+            !st.pauseOnMaximized,
+            HitTarget::FullscreenMaxOnly, HitTarget::FullscreenMaxInclude);
+    }
+    DrawSwitchRow(
+        toggleBatteryRect_, str.togglePauseBattery, str.descPauseBattery,
+        st.pauseOnBattery, hoverTarget_ == HitTarget::ToggleBatteryPause);
+    DrawSegmentPairRow(
+        fitModeRowRect_, str.labelFitMode, str.descFitMode,
+        settingFitCropRect_, str.btnCropFill,
+        settingFitFitRect_, str.btnFitBars,
+        cfg.fillModeCrop,
+        HitTarget::SettingFitCrop, HitTarget::SettingFitFit);
+
+    // Card 3: Appearance & Language
+    drawSectionCard(settingsAppearCardRect_, str.settingsAppearance);
+    DrawSegmentPairRow(
+        langRowRect_, str.settingsLanguage, str.descLanguage,
+        settingsLangViRect_, L"Ti\u1ebfng Vi\u1ec7t",
+        settingsLangEnRect_, L"English",
+        cfg.language == AppLanguage::Vietnamese,
+        HitTarget::LangVi, HitTarget::LangEn);
+    DrawSegmentPairRow(
+        accentRowRect_, str.settingsAccent, str.descAccent,
+        settingsAccentMonoRect_, str.accentMonochrome,
+        settingsAccentDynamicRect_, str.accentDynamic,
+        !cfg.dynamicAccent,
+        HitTarget::SettingAccentMono, HitTarget::SettingAccentDynamic);
+
+    renderTarget_->PopAxisAlignedClip();
+
+    if (maxScrollY_ > 1.0f) {
+        const float trackH = contentAreaRect_.bottom - contentAreaRect_.top;
+        const float thumbH = std::max(30.0f, trackH * (trackH / (trackH + maxScrollY_)));
+        const float thumbY = contentAreaRect_.top + (scrollY_ / maxScrollY_) * (trackH - thumbH);
+        const D2D1_RECT_F sb = D2D1::RectF(contentAreaRect_.right - 4.0f, thumbY, contentAreaRect_.right, thumbY + thumbH);
+        brush_->SetColor(HexColor(theme_.borderHairlineRgb, 0.22f));
+        renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(sb, 2.0f, 2.0f), brush_.Get());
+    }
 }
 
 void GuiWindow::DrawInspector(const AppConfig& cfg, const RuntimeStatus& st, const UiStrings& str) {
+    if (!showInspector_) {
+        return;
+    }
+
     brush_->SetColor(HexColor(theme_.bgSidebar));
     renderTarget_->FillRectangle(inspectorRect_, brush_.Get());
     brush_->SetColor(HexColor(theme_.borderHairlineRgb, theme_.borderHairlineAlpha));
@@ -1712,25 +1891,11 @@ void GuiWindow::DrawInspector(const AppConfig& cfg, const RuntimeStatus& st, con
     const float iLeft = inspPreviewRect_.left;
     const float iRight = inspPreviewRect_.right;
 
-    // Header + Accent swatch pill
     brush_->SetColor(HexColor(theme_.textPrimary));
     renderTarget_->DrawTextW(
         str.inspectorHeader.data(), static_cast<UINT32>(str.inspectorHeader.size()),
         bodyFormat_.Get(),
-        D2D1::RectF(iLeft, 16.0f, iRight - 72.0f, 40.0f),
-        brush_.Get());
-
-    const std::wstring hexLbl = FormatHexColorLabel(theme_.accentPrimary);
-    const D2D1_RECT_F swPill = D2D1::RectF(iRight - 70.0f, 18.0f, iRight, 38.0f);
-    brush_->SetColor(HexColor(theme_.bgSurface));
-    renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(swPill, 5.0f, 5.0f), brush_.Get());
-    brush_->SetColor(HexColor(theme_.accentPrimary));
-    renderTarget_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(swPill.left + 10.0f, 28.0f), 4.0f, 4.0f), brush_.Get());
-    brush_->SetColor(HexColor(theme_.textSecondary));
-    renderTarget_->DrawTextW(
-        hexLbl.c_str(), static_cast<UINT32>(hexLbl.size()),
-        badgeFormat_.Get(),
-        D2D1::RectF(swPill.left + 15.0f, swPill.top, swPill.right - 4.0f, swPill.bottom),
+        D2D1::RectF(iLeft, 18.0f, iRight, 42.0f),
         brush_.Get());
 
     const WallpaperItem* sel = nullptr;
@@ -1747,7 +1912,7 @@ void GuiWindow::DrawInspector(const AppConfig& cfg, const RuntimeStatus& st, con
         renderTarget_->DrawTextW(
             str.inspectorEmpty.data(), static_cast<UINT32>(str.inspectorEmpty.size()),
             smallFormat_.Get(),
-            D2D1::RectF(iLeft + 12.0f, inspPreviewRect_.bottom + 16.0f, iRight - 12.0f, inspPreviewRect_.bottom + 80.0f),
+            D2D1::RectF(iLeft + 10.0f, inspPreviewRect_.bottom + 20.0f, iRight - 10.0f, inspPreviewRect_.bottom + 90.0f),
             brush_.Get());
         return;
     }
@@ -1770,23 +1935,22 @@ void GuiWindow::DrawInspector(const AppConfig& cfg, const RuntimeStatus& st, con
     const std::wstring_view kindStr = sel->IsStaticImage()
         ? str.mediaStatic
         : (sel->isLivePhoto ? str.mediaLivePhoto : str.mediaVideo);
-    std::wstring subMeta = std::wstring(kindStr);
+    std::wstring subMeta(kindStr);
     if (!resTier.empty()) {
-        subMeta += L" \u2022 " + resTier;
+        subMeta += L" \u00b7 " + resTier;
     }
     brush_->SetColor(HexColor(theme_.textSecondary));
     renderTarget_->DrawTextW(
         subMeta.c_str(), static_cast<UINT32>(subMeta.size()),
         subtitleFormat_.Get(),
-        D2D1::RectF(iLeft, inspPreviewRect_.bottom + 34.0f, iRight, inspPreviewRect_.bottom + 52.0f),
+        D2D1::RectF(iLeft, inspPreviewRect_.bottom + 35.0f, iRight, inspPreviewRect_.bottom + 54.0f),
         brush_.Get());
 
-    // Metadata box
-    const D2D1_RECT_F metaBox = D2D1::RectF(iLeft, 258.0f, iRight, 318.0f);
+    // Clean Key-Value Metadata Card (no cramped 3-column truncation)
     brush_->SetColor(HexColor(theme_.bgSurface));
-    renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(metaBox, kControlRadius, kControlRadius), brush_.Get());
+    renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(inspMetaCardRect_, kControlRadius, kControlRadius), brush_.Get());
     brush_->SetColor(HexColor(theme_.borderHairlineRgb, theme_.borderHairlineAlpha));
-    renderTarget_->DrawRoundedRectangle(D2D1::RoundedRect(metaBox, kControlRadius, kControlRadius), brush_.Get(), 1.0f);
+    renderTarget_->DrawRoundedRectangle(D2D1::RoundedRect(inspMetaCardRect_, kControlRadius, kControlRadius), brush_.Get(), 1.0f);
 
     const std::wstring resVal = (sel->width > 0 && sel->height > 0)
         ? (std::to_wstring(sel->width) + L"\u00d7" + std::to_wstring(sel->height))
@@ -1796,37 +1960,40 @@ void GuiWindow::DrawInspector(const AppConfig& cfg, const RuntimeStatus& st, con
         : (sel->fps > 0 ? (std::to_wstring(sel->fps) + L" FPS") : std::wstring(str.metaUnknown));
     const std::wstring sizeVal = FormatFileSizeLabel(sel->fileSizeBytes, str);
 
-    auto drawMetaCol = [&](float x0, float x1, std::wstring_view k, const std::wstring& v) {
-        brush_->SetColor(HexColor(theme_.textMuted));
-        renderTarget_->DrawTextW(k.data(), static_cast<UINT32>(k.size()), badgeFormat_.Get(), D2D1::RectF(x0, 266.0f, x1, 284.0f), brush_.Get());
+    auto drawMetaRow = [&](int idx, std::wstring_view k, const std::wstring& v) {
+        const float y0 = inspMetaCardRect_.top + 6.0f + static_cast<float>(idx) * 26.0f;
+        const float y1 = y0 + 26.0f;
+        if (idx > 0) {
+            brush_->SetColor(HexColor(theme_.borderHairlineRgb, 0.05f));
+            renderTarget_->DrawLine(
+                D2D1::Point2F(inspMetaCardRect_.left + 12.0f, y0),
+                D2D1::Point2F(inspMetaCardRect_.right - 12.0f, y0),
+                brush_.Get(), 1.0f);
+        }
+        brush_->SetColor(HexColor(theme_.textSecondary));
+        renderTarget_->DrawTextW(
+            k.data(), static_cast<UINT32>(k.size()),
+            subtitleFormat_.Get(),
+            D2D1::RectF(inspMetaCardRect_.left + 12.0f, y0, inspMetaCardRect_.left + 122.0f, y1),
+            brush_.Get());
         brush_->SetColor(HexColor(theme_.textPrimary));
-        renderTarget_->DrawTextW(v.c_str(), static_cast<UINT32>(v.size()), smallFormat_.Get(), D2D1::RectF(x0, 286.0f, x1, 308.0f), brush_.Get());
+        renderTarget_->DrawTextW(
+            v.c_str(), static_cast<UINT32>(v.size()),
+            metaRightFormat_.Get(),
+            D2D1::RectF(inspMetaCardRect_.left + 120.0f, y0, inspMetaCardRect_.right - 12.0f, y1),
+            brush_.Get());
     };
-    const float colW = (iRight - iLeft) / 3.0f;
-    drawMetaCol(iLeft + 4.0f, iLeft + colW, str.metaResolution, resVal);
-    drawMetaCol(iLeft + colW, iLeft + colW * 2.0f, str.metaFrameRate, fpsVal);
-    drawMetaCol(iLeft + colW * 2.0f, iRight - 4.0f, str.metaFileSize, sizeVal);
+    drawMetaRow(0, str.metaResolution, resVal);
+    drawMetaRow(1, str.metaFrameRate, fpsVal);
+    drawMetaRow(2, str.metaFileSize, sizeVal);
 
-    // Playback & Fit Controls
-    auto drawMiniBtn = [&](const D2D1_RECT_F& r, std::wstring_view lbl, bool active, bool hovered, bool danger = false) {
-        brush_->SetColor(HexColor(hovered ? theme_.bgElevated : theme_.bgSurface));
-        renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(r, kControlRadius, kControlRadius), brush_.Get());
-        brush_->SetColor(HexColor(active ? theme_.accentPrimary : theme_.borderHairlineRgb, active ? 0.55f : theme_.borderHairlineAlpha));
-        renderTarget_->DrawRoundedRectangle(D2D1::RoundedRect(r, kControlRadius, kControlRadius), brush_.Get(), 1.0f);
-        brush_->SetColor(HexColor(danger && hovered ? kStatusErrorRgb : (active ? theme_.textPrimary : theme_.textSecondary)));
-        renderTarget_->DrawTextW(lbl.data(), static_cast<UINT32>(lbl.size()), smallFormat_.Get(), r, brush_.Get());
-    };
-    drawMiniBtn(inspPlayPauseRect_, st.userPaused ? str.btnPlay : str.btnPause, !st.userPaused, hoverTarget_ == HitTarget::InspectorPlayPause);
-    drawMiniBtn(inspMuteRect_, cfg.muted ? str.btnMuted : str.btnSoundOn, !cfg.muted, hoverTarget_ == HitTarget::InspectorMute);
-    drawMiniBtn(inspFitCropRect_, cfg.fillModeCrop ? str.btnCropFill : str.btnFitBars, cfg.fillModeCrop, hoverTarget_ == HitTarget::InspectorFitCrop);
-
-    // Target Monitor Selector (when 2+ monitors)
+    // Target Monitor Selector (2+ monitors)
     if (!inspTargetRects_.empty()) {
         brush_->SetColor(HexColor(theme_.textSecondary));
         renderTarget_->DrawTextW(
             str.inspectorTarget.data(), static_cast<UINT32>(str.inspectorTarget.size()),
             subtitleFormat_.Get(),
-            D2D1::RectF(iLeft, 406.0f, iRight, 424.0f),
+            D2D1::RectF(iLeft, inspTargetLabelY_, iRight, inspTargetLabelY_ + 20.0f),
             brush_.Get());
 
         for (size_t ci = 0; ci < inspTargetRects_.size(); ++ci) {
@@ -1843,20 +2010,35 @@ void GuiWindow::DrawInspector(const AppConfig& cfg, const RuntimeStatus& st, con
                 renderTarget_->DrawRoundedRectangle(D2D1::RoundedRect(inspTargetRects_[ci], kPillRadius, kPillRadius), brush_.Get(), 1.0f);
             }
             brush_->SetColor(HexColor(selected ? theme_.accentOnPrimary : theme_.textPrimary));
-            renderTarget_->DrawTextW(lbl.c_str(), static_cast<UINT32>(lbl.size()), badgeFormat_.Get(), inspTargetRects_[ci], brush_.Get());
+            renderTarget_->DrawTextW(lbl.c_str(), static_cast<UINT32>(lbl.size()), smallFormat_.Get(), inspTargetRects_[ci], brush_.Get());
         }
     }
 
-    // Bottom Favorite / Delete + Prominent Apply Wallpaper CTA
-    drawMiniBtn(inspFavRect_, sel->favorite ? str.btnUnfavorite : str.btnFavorite, sel->favorite, hoverTarget_ == HitTarget::InspectorFavorite);
-    drawMiniBtn(inspDeleteRect_, str.btnDelete, false, hoverTarget_ == HitTarget::InspectorDelete, /*danger=*/true);
+    // Secondary danger action (Remove) + Primary CTA
+    const bool delHovered = (hoverTarget_ == HitTarget::InspectorDelete);
+    brush_->SetColor(HexColor(delHovered ? theme_.bgElevated : theme_.bgSurface));
+    renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(inspDeleteRect_, kControlRadius, kControlRadius), brush_.Get());
+    brush_->SetColor(HexColor(delHovered ? kStatusErrorRgb : theme_.borderHairlineRgb, delHovered ? 0.55f : theme_.borderHairlineAlpha));
+    renderTarget_->DrawRoundedRectangle(D2D1::RoundedRect(inspDeleteRect_, kControlRadius, kControlRadius), brush_.Get(), 1.0f);
+    brush_->SetColor(HexColor(delHovered ? kStatusErrorRgb : theme_.textSecondary));
+    renderTarget_->DrawTextW(str.btnDelete.data(), static_cast<UINT32>(str.btnDelete.size()), smallFormat_.Get(), inspDeleteRect_, brush_.Get());
 
+    // Primary CTA (reflects whether already active on target monitor)
+    bool isAlreadyActive = false;
+    if (st.monitors.empty() || st.targetMonitorIndex < 0) {
+        isAlreadyActive = (sel->id == cfg.activeId) &&
+            (st.monitors.size() <= 1 || cfg.multiMonitorMode == MultiMonitorMode::SyncAll);
+    } else if (static_cast<size_t>(st.targetMonitorIndex) < st.monitors.size()) {
+        isAlreadyActive = (st.monitors[static_cast<size_t>(st.targetMonitorIndex)].activeWallpaperId == sel->id);
+    }
+
+    const std::wstring_view applyLbl = isAlreadyActive ? str.btnApplyActive : str.btnApplyWallpaper;
     const bool applyHover = (hoverTarget_ == HitTarget::InspectorApply);
     brush_->SetColor(HexColor(theme_.accentPrimary, applyHover ? 0.88f : 1.0f));
     renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(inspApplyRect_, kControlRadius, kControlRadius), brush_.Get());
     brush_->SetColor(HexColor(theme_.accentOnPrimary));
     renderTarget_->DrawTextW(
-        str.btnApplyWallpaper.data(), static_cast<UINT32>(str.btnApplyWallpaper.size()),
+        applyLbl.data(), static_cast<UINT32>(applyLbl.size()),
         sectionFormat_.Get(), inspApplyRect_, brush_.Get());
 }
 
@@ -1880,7 +2062,7 @@ void GuiWindow::Render() {
     DrawSidebar(st, cfg, str);
 
     if (activeTab_ == SidebarTab::MonitorSetup) {
-        DrawMonitorSetup(st, str);
+        DrawMonitorSetup(cfg, st, str);
     } else if (activeTab_ == SidebarTab::Settings) {
         DrawSettings(st, cfg, str);
     } else {
@@ -1903,9 +2085,14 @@ void GuiWindow::Render() {
     }
 
     const HRESULT hr = renderTarget_->EndDraw();
-    if (hr == D2DERR_RECREATE_TARGET) {
+    if (FAILED(hr)) {
+        if (hr != D2DERR_RECREATE_TARGET) {
+            LogNonFatalDiagnostic(L"GUI_RENDER", L"ID2D1HwndRenderTarget::EndDraw failed; recreating target.");
+        }
         ReleaseAllD2dResources();
-        ::InvalidateRect(hwnd_, nullptr, FALSE);
+        if (hwnd_ && ::IsWindow(hwnd_)) {
+            ::InvalidateRect(hwnd_, nullptr, FALSE);
+        }
     }
 }
 
@@ -1917,52 +2104,61 @@ GuiWindow::HitTarget GuiWindow::HitTest(float dipX, float dipY, int* outIdx) con
     }
 
     // Left Sidebar
-    for (int i = 0; i < 5; ++i) {
+    for (int i = 0; i < 3; ++i) {
         if (PointInRect(dipX, dipY, navRects_[i])) {
             if (outIdx) *outIdx = i;
             return HitTarget::NavItem;
         }
     }
-    if (PointInRect(dipX, dipY, langViRect_)) return HitTarget::LangVi;
-    if (PointInRect(dipX, dipY, langEnRect_)) return HitTarget::LangEn;
+    if (PointInRect(dipX, dipY, nowPlayingCardRect_)) return HitTarget::NowPlayingCard;
 
-    // Right Inspector
-    if (PointInRect(dipX, dipY, inspApplyRect_)) return HitTarget::InspectorApply;
-    if (PointInRect(dipX, dipY, inspFavRect_)) return HitTarget::InspectorFavorite;
-    if (PointInRect(dipX, dipY, inspDeleteRect_)) return HitTarget::InspectorDelete;
-    if (PointInRect(dipX, dipY, inspPlayPauseRect_)) return HitTarget::InspectorPlayPause;
-    if (PointInRect(dipX, dipY, inspMuteRect_)) return HitTarget::InspectorMute;
-    if (PointInRect(dipX, dipY, inspFitCropRect_)) return HitTarget::InspectorFitCrop;
-    for (size_t i = 0; i < inspTargetRects_.size(); ++i) {
-        if (PointInRect(dipX, dipY, inspTargetRects_[i])) {
-            if (outIdx) *outIdx = static_cast<int>(i);
-            return HitTarget::InspectorTargetChip;
+    // Right Detail Panel (Library only)
+    if (showInspector_) {
+        if (PointInRect(dipX, dipY, inspApplyRect_)) return HitTarget::InspectorApply;
+        if (PointInRect(dipX, dipY, inspDeleteRect_)) return HitTarget::InspectorDelete;
+        for (size_t i = 0; i < inspTargetRects_.size(); ++i) {
+            if (PointInRect(dipX, dipY, inspTargetRects_[i])) {
+                if (outIdx) *outIdx = static_cast<int>(i);
+                return HitTarget::InspectorTargetChip;
+            }
         }
     }
 
     // Center Views
     if (activeTab_ == SidebarTab::MonitorSetup) {
-        if (PointInRect(dipX, dipY, monAllBtnRect_)) return HitTarget::MonTargetAll;
-        for (size_t i = 0; i < monitorCards_.size(); ++i) {
-            if (PointInRect(dipX, dipY, monitorCards_[i].cardRect)) {
-                if (outIdx) *outIdx = static_cast<int>(i);
-                return HitTarget::MonTargetCard;
+        if (PointInRect(dipX, dipY, monModeSyncRect_)) return HitTarget::MonModeSync;
+        if (PointInRect(dipX, dipY, monModePerRect_)) return HitTarget::MonModePer;
+        if (PointInRect(dipX, dipY, contentAreaRect_)) {
+            for (size_t i = 0; i < monitorCards_.size(); ++i) {
+                if (PointInRect(dipX, dipY, monitorCards_[i].cardRect)) {
+                    if (outIdx) *outIdx = static_cast<int>(i);
+                    return HitTarget::MonTargetCard;
+                }
             }
         }
         return HitTarget::None;
     }
 
     if (activeTab_ == SidebarTab::Settings) {
+        if (!PointInRect(dipX, dipY, contentAreaRect_)) {
+            return HitTarget::None;
+        }
         if (PointInRect(dipX, dipY, settingsLangViRect_)) return HitTarget::LangVi;
         if (PointInRect(dipX, dipY, settingsLangEnRect_)) return HitTarget::LangEn;
         if (PointInRect(dipX, dipY, settingsAccentMonoRect_)) return HitTarget::SettingAccentMono;
         if (PointInRect(dipX, dipY, settingsAccentDynamicRect_)) return HitTarget::SettingAccentDynamic;
+        if (PointInRect(dipX, dipY, settingFitCropRect_)) return HitTarget::SettingFitCrop;
+        if (PointInRect(dipX, dipY, settingFitFitRect_)) return HitTarget::SettingFitFit;
         if (PointInRect(dipX, dipY, toggleBootRect_)) return HitTarget::ToggleInstantBoot;
-        if (hasFullscreenSubRects_ && PointInRect(dipX, dipY, fullscreenScopeRect_)) return HitTarget::ToggleFullscreenScope;
-        if (hasFullscreenSubRects_ && PointInRect(dipX, dipY, fullscreenMaximizedRect_)) return HitTarget::TogglePauseMaximized;
+        if (PointInRect(dipX, dipY, toggleLockSyncRect_)) return HitTarget::ToggleSyncLockScreen;
+        if (hasFullscreenSubRects_) {
+            if (PointInRect(dipX, dipY, fsScopeActiveRect_)) return HitTarget::FullscreenScopeActive;
+            if (PointInRect(dipX, dipY, fsScopeAllRect_)) return HitTarget::FullscreenScopeAll;
+            if (PointInRect(dipX, dipY, fsMaxOnlyRect_)) return HitTarget::FullscreenMaxOnly;
+            if (PointInRect(dipX, dipY, fsMaxIncludeRect_)) return HitTarget::FullscreenMaxInclude;
+        }
         if (PointInRect(dipX, dipY, toggleFullscreenRect_)) return HitTarget::ToggleFullscreenPause;
         if (PointInRect(dipX, dipY, toggleBatteryRect_)) return HitTarget::ToggleBatteryPause;
-        if (PointInRect(dipX, dipY, toggleLockSyncRect_)) return HitTarget::ToggleSyncLockScreen;
         return HitTarget::None;
     }
 
@@ -1970,7 +2166,7 @@ GuiWindow::HitTarget GuiWindow::HitTest(float dipX, float dipY, int* outIdx) con
     if (!searchQuery_.empty() && PointInRect(dipX, dipY, searchClearRect_)) return HitTarget::SearchClear;
     if (PointInRect(dipX, dipY, searchBoxRect_)) return HitTarget::SearchBox;
     if (PointInRect(dipX, dipY, addBtnRect_)) return HitTarget::AddBtn;
-    for (int i = 0; i < 5; ++i) {
+    for (int i = 0; i < 3; ++i) {
         if (PointInRect(dipX, dipY, filterChipRects_[i])) {
             if (outIdx) *outIdx = i;
             return HitTarget::FilterChip;
@@ -1985,64 +2181,81 @@ GuiWindow::HitTarget GuiWindow::HitTest(float dipX, float dipY, int* outIdx) con
             const auto& card = cards_[static_cast<size_t>(i)];
             if (PointInRect(dipX, dipY, card.cardRect)) {
                 if (outIdx) *outIdx = i;
-                if (PointInRect(dipX, dipY, card.favRect)) {
-                    return HitTarget::CardFavorite;
-                }
                 return HitTarget::Card;
             }
-        }
-        if (hasDropSlot_ && PointInRect(dipX, dipY, dropSlotRect_)) {
-            return HitTarget::DropSlot;
         }
     }
 
     return HitTarget::None;
 }
 
-void GuiWindow::ShowCardAssignMenu(const std::wstring& cardId, POINT screenPt) {
-    const AppConfig cfg = callbacks_.queryConfig ? callbacks_.queryConfig() : AppConfig{};
-    const RuntimeStatus st = callbacks_.queryStatus ? callbacks_.queryStatus() : RuntimeStatus{};
-    if (st.monitors.size() < 2 || cardId.empty()) {
+void GuiWindow::ShowCardContextMenu(const std::wstring& cardId, POINT screenPt) {
+    if (cardId.empty()) {
         return;
     }
-
+    const AppConfig cfg = callbacks_.queryConfig ? callbacks_.queryConfig() : AppConfig{};
+    const RuntimeStatus st = callbacks_.queryStatus ? callbacks_.queryStatus() : RuntimeStatus{};
     const UiStrings& str = GetUiStrings(cfg.language);
-    HMENU menu = ::CreatePopupMenu();
-    if (!menu) return;
 
-    bool allShareCard = true;
-    for (const auto& mon : st.monitors) {
-        if (mon.activeWallpaperId != cardId) {
-            allShareCard = false;
+    const WallpaperItem* targetItem = nullptr;
+    for (const auto& item : cfg.library) {
+        if (item.id == cardId) {
+            targetItem = &item;
             break;
         }
     }
-
-    constexpr UINT kCmdAllMonitors = 1;
-    constexpr UINT kCmdMonitorBase = 100;
-    const std::wstring allLabel(str.menuAssignAll);
-    ::AppendMenuW(menu, MF_STRING | (allShareCard ? MF_CHECKED : 0), kCmdAllMonitors, allLabel.c_str());
-    ::AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-
-    for (size_t i = 0; i < st.monitors.size(); ++i) {
-        std::wstring label = std::wstring(str.menuAssignMonPrefix) + std::to_wstring(i + 1);
-        if (st.monitors[i].isPrimary) label += L" \u2605";
-        const bool monMatches = (st.monitors[i].activeWallpaperId == cardId);
-        ::AppendMenuW(menu, MF_STRING | (monMatches ? MF_CHECKED : 0), kCmdMonitorBase + static_cast<UINT>(i), label.c_str());
+    if (!targetItem) {
+        return;
     }
+
+    HMENU menu = ::CreatePopupMenu();
+    if (!menu) return;
+
+    constexpr UINT kCmdApplyTarget = 1;
+    constexpr UINT kCmdAllMonitors = 2;
+    constexpr UINT kCmdDelete = 3;
+    constexpr UINT kCmdMonitorBase = 100;
+
+    if (st.monitors.size() >= 2) {
+        bool allShareCard = true;
+        for (const auto& mon : st.monitors) {
+            if (mon.activeWallpaperId != cardId) {
+                allShareCard = false;
+                break;
+            }
+        }
+        const std::wstring allLabel(str.menuAssignAll);
+        ::AppendMenuW(menu, MF_STRING | (allShareCard ? MF_CHECKED : 0), kCmdAllMonitors, allLabel.c_str());
+        for (size_t i = 0; i < st.monitors.size(); ++i) {
+            std::wstring label = std::wstring(str.menuAssignMonPrefix) + std::to_wstring(i + 1);
+            if (st.monitors[i].isPrimary) label += L" \u2605";
+            const bool monMatches = (st.monitors[i].activeWallpaperId == cardId);
+            ::AppendMenuW(menu, MF_STRING | (monMatches ? MF_CHECKED : 0), kCmdMonitorBase + static_cast<UINT>(i), label.c_str());
+        }
+    } else {
+        const std::wstring applyLabel(str.menuApplyNow);
+        ::AppendMenuW(menu, MF_STRING | (cfg.activeId == cardId ? MF_CHECKED : 0), kCmdApplyTarget, applyLabel.c_str());
+    }
+
+    ::AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    const std::wstring delLabel(str.menuDelete);
+    ::AppendMenuW(menu, MF_STRING, kCmdDelete, delLabel.c_str());
 
     const UINT cmd = static_cast<UINT>(::TrackPopupMenu(
         menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, screenPt.x, screenPt.y, 0, hwnd_, nullptr));
     ::DestroyMenu(menu);
 
-    if (cmd == 0 || !callbacks_.onAssignWallpaper) return;
-    if (cmd == kCmdAllMonitors) {
+    if (cmd == 0) return;
+    if (cmd == kCmdApplyTarget && callbacks_.onAssignWallpaper) {
         callbacks_.onAssignWallpaper(cardId, -1);
-        Refresh();
-    } else if (cmd >= kCmdMonitorBase && (cmd - kCmdMonitorBase) < st.monitors.size()) {
+    } else if (cmd == kCmdAllMonitors && callbacks_.onAssignWallpaper) {
+        callbacks_.onAssignWallpaper(cardId, -1);
+    } else if (cmd == kCmdDelete && callbacks_.onDeleteWallpaper) {
+        callbacks_.onDeleteWallpaper(cardId);
+    } else if (cmd >= kCmdMonitorBase && (cmd - kCmdMonitorBase) < st.monitors.size() && callbacks_.onAssignWallpaper) {
         callbacks_.onAssignWallpaper(cardId, static_cast<int>(cmd - kCmdMonitorBase));
-        Refresh();
     }
+    Refresh();
 }
 
 void GuiWindow::OpenMediaPickerDialog() {
@@ -2142,7 +2355,14 @@ LRESULT CALLBACK GuiWindow::StaticWndProc(HWND hwnd, UINT msg, WPARAM wParam, LP
     if (!self) {
         return ::DefWindowProcW(hwnd, msg, wParam, lParam);
     }
-    return self->HandleMessage(msg, wParam, lParam);
+    try {
+        return self->HandleMessage(msg, wParam, lParam);
+    } catch (const std::exception& ex) {
+        LogNonFatalDiagnostic(L"GUI_WNDPROC", Utf8ToWide(ex.what()).c_str());
+    } catch (...) {
+        LogNonFatalDiagnostic(L"GUI_WNDPROC", L"Unhandled C++ exception inside GuiWindow::HandleMessage");
+    }
+    return ::DefWindowProcW(hwnd, msg, wParam, lParam);
 }
 
 LRESULT GuiWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
@@ -2178,8 +2398,8 @@ LRESULT GuiWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
 
         case WM_GETMINMAXINFO: {
             auto* mmi = reinterpret_cast<MINMAXINFO*>(lParam);
-            mmi->ptMinTrackSize.x = ::MulDiv(1020, static_cast<int>(dpi_), 96);
-            mmi->ptMinTrackSize.y = ::MulDiv(640, static_cast<int>(dpi_), 96);
+            mmi->ptMinTrackSize.x = ::MulDiv(960, static_cast<int>(dpi_), 96);
+            mmi->ptMinTrackSize.y = ::MulDiv(540, static_cast<int>(dpi_), 96);
             return 0;
         }
 
@@ -2278,12 +2498,25 @@ LRESULT GuiWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                     ClearNotice();
                     return 0;
                 case HitTarget::NavItem:
-                    if (idx >= 0 && idx < 5) {
+                    if (idx >= 0 && idx < 3) {
                         activeTab_ = static_cast<SidebarTab>(idx);
                         scrollY_ = 0.0f;
                         Refresh();
                     }
                     return 0;
+                case HitTarget::NowPlayingCard: {
+                    const AppConfig cfg = callbacks_.queryConfig ? callbacks_.queryConfig() : AppConfig{};
+                    if (!cfg.activeId.empty()) {
+                        selectedId_ = cfg.activeId;
+                        if (activeTab_ == SidebarTab::MonitorSetup || activeTab_ == SidebarTab::Settings) {
+                            activeTab_ = SidebarTab::Library;
+                            activeFilter_ = FilterPill::All;
+                            scrollY_ = 0.0f;
+                        }
+                        Refresh();
+                    }
+                    return 0;
+                }
                 case HitTarget::LangVi:
                     if (callbacks_.onSetLanguage) {
                         callbacks_.onSetLanguage(AppLanguage::Vietnamese);
@@ -2310,7 +2543,7 @@ LRESULT GuiWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                     OpenMediaPickerDialog();
                     return 0;
                 case HitTarget::FilterChip:
-                    if (idx >= 0 && idx < 5) {
+                    if (idx >= 0 && idx < 3) {
                         activeFilter_ = static_cast<FilterPill>(idx);
                         scrollY_ = 0.0f;
                         Refresh();
@@ -2322,16 +2555,20 @@ LRESULT GuiWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                         Refresh();
                     }
                     return 0;
-                case HitTarget::CardFavorite:
-                    if (idx >= 0 && idx < static_cast<int>(cards_.size()) && callbacks_.onToggleFavorite) {
-                        callbacks_.onToggleFavorite(cards_[static_cast<size_t>(idx)].id);
-                        Refresh();
-                    }
-                    return 0;
-                case HitTarget::MonTargetAll:
+                case HitTarget::MonModeSync:
                     if (callbacks_.onSelectTargetMonitor) {
                         callbacks_.onSelectTargetMonitor(-1);
                         Refresh();
+                    }
+                    return 0;
+                case HitTarget::MonModePer:
+                    if (callbacks_.onSelectTargetMonitor) {
+                        const RuntimeStatus st = callbacks_.queryStatus ? callbacks_.queryStatus() : RuntimeStatus{};
+                        if (!st.monitors.empty()) {
+                            const int nextIdx = st.targetMonitorIndex >= 0 ? st.targetMonitorIndex : 0;
+                            callbacks_.onSelectTargetMonitor(nextIdx);
+                            Refresh();
+                        }
                     }
                     return 0;
                 case HitTarget::MonTargetCard:
@@ -2354,6 +2591,17 @@ LRESULT GuiWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                         }
                     }
                     return 0;
+                case HitTarget::SettingFitCrop:
+                case HitTarget::SettingFitFit:
+                    if (callbacks_.onToggleFillModeCrop) {
+                        const AppConfig cfg = callbacks_.queryConfig ? callbacks_.queryConfig() : AppConfig{};
+                        const bool wantCrop = (hit == HitTarget::SettingFitCrop);
+                        if (cfg.fillModeCrop != wantCrop) {
+                            callbacks_.onToggleFillModeCrop();
+                            Refresh();
+                        }
+                    }
+                    return 0;
                 case HitTarget::ToggleInstantBoot:
                     if (callbacks_.onToggleInstantBootService) callbacks_.onToggleInstantBootService();
                     Refresh();
@@ -2362,13 +2610,29 @@ LRESULT GuiWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                     if (callbacks_.onTogglePauseFullscreen) callbacks_.onTogglePauseFullscreen();
                     Refresh();
                     return 0;
-                case HitTarget::ToggleFullscreenScope:
-                    if (callbacks_.onToggleFullscreenScope) callbacks_.onToggleFullscreenScope();
-                    Refresh();
+                case HitTarget::FullscreenScopeActive:
+                case HitTarget::FullscreenScopeAll:
+                    if (callbacks_.onToggleFullscreenScope) {
+                        const RuntimeStatus st = callbacks_.queryStatus ? callbacks_.queryStatus() : RuntimeStatus{};
+                        const FullscreenPauseScope wantScope = (hit == HitTarget::FullscreenScopeAll)
+                            ? FullscreenPauseScope::AllMonitors
+                            : FullscreenPauseScope::PerMonitor;
+                        if (st.fullscreenPauseScope != wantScope) {
+                            callbacks_.onToggleFullscreenScope();
+                            Refresh();
+                        }
+                    }
                     return 0;
-                case HitTarget::TogglePauseMaximized:
-                    if (callbacks_.onTogglePauseMaximized) callbacks_.onTogglePauseMaximized();
-                    Refresh();
+                case HitTarget::FullscreenMaxOnly:
+                case HitTarget::FullscreenMaxInclude:
+                    if (callbacks_.onTogglePauseMaximized) {
+                        const RuntimeStatus st = callbacks_.queryStatus ? callbacks_.queryStatus() : RuntimeStatus{};
+                        const bool wantMax = (hit == HitTarget::FullscreenMaxInclude);
+                        if (st.pauseOnMaximized != wantMax) {
+                            callbacks_.onTogglePauseMaximized();
+                            Refresh();
+                        }
+                    }
                     return 0;
                 case HitTarget::ToggleBatteryPause:
                     if (callbacks_.onTogglePauseBattery) callbacks_.onTogglePauseBattery();
@@ -2378,27 +2642,9 @@ LRESULT GuiWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                     if (callbacks_.onToggleSyncLockScreen) callbacks_.onToggleSyncLockScreen();
                     Refresh();
                     return 0;
-                case HitTarget::InspectorPlayPause:
-                    if (callbacks_.onToggleUserPaused) callbacks_.onToggleUserPaused();
-                    Refresh();
-                    return 0;
-                case HitTarget::InspectorMute:
-                    if (callbacks_.onToggleMuted) callbacks_.onToggleMuted();
-                    Refresh();
-                    return 0;
-                case HitTarget::InspectorFitCrop:
-                    if (callbacks_.onToggleFillModeCrop) callbacks_.onToggleFillModeCrop();
-                    Refresh();
-                    return 0;
                 case HitTarget::InspectorTargetChip:
                     if (idx >= 0 && callbacks_.onSelectTargetMonitor) {
                         callbacks_.onSelectTargetMonitor(idx - 1);
-                        Refresh();
-                    }
-                    return 0;
-                case HitTarget::InspectorFavorite:
-                    if (!selectedId_.empty() && callbacks_.onToggleFavorite) {
-                        callbacks_.onToggleFavorite(selectedId_);
                         Refresh();
                     }
                     return 0;
@@ -2424,12 +2670,13 @@ LRESULT GuiWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             toDip(lParam, dx, dy);
 
             int idx = -1;
-            if (HitTest(dx, dy, &idx) == HitTarget::Card && idx >= 0 && idx < static_cast<int>(cards_.size())) {
+            const HitTarget hit = HitTest(dx, dy, &idx);
+            if (hit == HitTarget::Card && idx >= 0 && idx < static_cast<int>(cards_.size())) {
                 selectedId_ = cards_[static_cast<size_t>(idx)].id;
                 Refresh();
                 POINT pt{static_cast<short>(LOWORD(lParam)), static_cast<short>(HIWORD(lParam))};
                 ::ClientToScreen(hwnd_, &pt);
-                ShowCardAssignMenu(cards_[static_cast<size_t>(idx)].id, pt);
+                ShowCardContextMenu(cards_[static_cast<size_t>(idx)].id, pt);
             }
             return 0;
         }
@@ -2497,7 +2744,7 @@ LRESULT GuiWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
 
             if ((::GetKeyState(VK_CONTROL) & 0x8000) != 0 && wParam == 'F') {
                 if (activeTab_ == SidebarTab::MonitorSetup || activeTab_ == SidebarTab::Settings) {
-                    activeTab_ = SidebarTab::AllWallpapers;
+                    activeTab_ = SidebarTab::Library;
                 }
                 searchFocused_ = true;
                 Refresh();
@@ -2511,7 +2758,9 @@ LRESULT GuiWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                     Hide();
                     return 0;
                 case VK_RETURN:
-                    ApplySelectedOrTarget();
+                    if (showInspector_) {
+                        ApplySelectedOrTarget();
+                    }
                     return 0;
                 case VK_DOWN:
                     nextScroll += 64.0f;

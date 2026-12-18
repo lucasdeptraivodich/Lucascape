@@ -101,6 +101,17 @@ struct WallpaperApplyRequest {
     HWND notifyHwnd = nullptr;
 };
 
+[[nodiscard]] bool PrepareWallpaperCacheFile(
+    const std::wstring& stillImagePath,
+    const std::wstring& videoPath,
+    const std::wstring& fallbackThumbPath,
+    const std::wstring& cachedImagePath,
+    bool regenerateCache,
+    UINT maxWidth,
+    std::wstring& outTargetPath,
+    bool& outRegenerated,
+    std::wstring* outError = nullptr);
+
 /**
  * @brief Asynchronously extracts (if needed) cached_first_frame.jpg and applies Desktop static wallpaper
  *        and/or Windows Lock Screen (C++/WinRT LockScreen::SetImageFileAsync with SetImageStreamAsync fallback)

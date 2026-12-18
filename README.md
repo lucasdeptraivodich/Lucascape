@@ -1,17 +1,17 @@
 <p align="center">
-  <img src="assets/lucascape.png" width="120" alt="Lucascape Logo" />
+  <img src="assets/kinowall.png" width="120" alt="KinoWall Logo" />
 </p>
 
-<h1 align="center">Lucascape</h1>
+<h1 align="center">KinoWall</h1>
 
 <p align="center">
   <b>Phần mềm hình nền động <code>.mp4</code> siêu nhẹ, khởi động tức thì 0ms cho Windows 10 &amp; Windows 11</b><br/>
-  Viết thuần bằng C++20, Win32 API, Direct3D 11, Direct2D và Windows Media Foundation — chỉ <b>1 file <code>Lucascape.exe</code> duy nhất</b> (~910 KB).
+  Viết thuần bằng C++20, Win32 API, Direct3D 11, Direct2D và Windows Media Foundation — chỉ <b>1 file <code>KinoWall.exe</code> duy nhất</b> (~910 KB).
 </p>
 
 <p align="center">
   <a href="https://github.com/lucasdeptraivodich/Lucascape/releases/latest">
-    <b>Tải ngay Lucascape.exe (Releases)</b>
+    <b>Tải ngay KinoWall.exe (Releases)</b>
   </a>
 </p>
 
@@ -19,7 +19,7 @@
 
 ## Điểm nổi bật
 
-- **Chỉ 1 file duy nhất (`Lucascape.exe`):** Tự chứa toàn bộ từ giao diện, bộ phát video phần cứng cho tới Windows Service, liên kết tĩnh `/MT` nên không cần cài thêm DLL, WebView2, Electron, FFmpeg hay `mpv`.
+- **Chỉ 1 file duy nhất (`KinoWall.exe`):** Tự chứa toàn bộ từ giao diện, bộ phát video phần cứng cho tới Windows Service, liên kết tĩnh `/MT` nên không cần cài thêm DLL, WebView2, Electron, FFmpeg hay `mpv`.
 - **Khởi động 0ms cùng Windows:** Pre-warm GPU song song với `explorer.exe` ngay khi đăng nhập thay vì chờ mục `Startup` của Windows.
 - **Nhẹ tối đa cho RAM & GPU:**
   - Bộ giải mã phần cứng `IMFMediaEngine` + D3D11 tái sử dụng duy nhất 1 `ID3D11Texture2D` render target.
@@ -38,12 +38,12 @@ Các phần mềm hình nền động thông thường hay gặp 1 trong 2 vấn
 1. **Chờ thư mục `Startup` của Windows:** Bị Windows trì hoãn 5–15 giây sau khi vào Desktop mới mở app, làm hiện màn hình tĩnh rất lâu.
 2. **Tiêm DLL (`DLL Injection`) vào `explorer.exe`:** Dễ gây crash thanh Taskbar hoặc bị phần mềm diệt virus báo nhầm.
 
-**Lucascape giải quyết triệt để bằng kiến trúc 3 chế độ trong cùng 1 file `Lucascape.exe`, hoàn toàn không đụng vào bộ nhớ của `explorer.exe`:**
+**KinoWall giải quyết triệt để bằng kiến trúc 3 chế độ trong cùng 1 file `KinoWall.exe`, hoàn toàn không đụng vào bộ nhớ của `explorer.exe`:**
 
 ```mermaid
 flowchart LR
-    A["1. Đăng nhập Windows"] -->|"WTS_SESSION_LOGON"| B["Lucascape.exe --service (SYSTEM)"]
-    B -->|"CreateProcessAsUserW + CreateEnvironmentBlock"| C["Lucascape.exe --autostart"]
+    A["1. Đăng nhập Windows"] -->|"WTS_SESSION_LOGON"| B["KinoWall.exe --service (SYSTEM)"]
+    B -->|"CreateProcessAsUserW + CreateEnvironmentBlock"| C["KinoWall.exe --autostart"]
     C -->|"HIGH_PRIORITY_CLASS + Pre-warm VRAM"| D["D3D11 + IMFMediaEngine nạp sẵn Frame 0"]
     A -->|"Chạy song song"| E["explorer.exe tạo Progman / SHELLDLL_DefView"]
     D -->|"Dò mỗi 5ms + gửi 0x052C"| F["Gắn vào WorkerW sau icon Desktop"]
@@ -53,17 +53,17 @@ flowchart LR
 
 ### Quy trình hoạt động chi tiết
 
-1. **Tầng đánh thức sớm (`Lucascape.exe --service`):**
-   - Khi bạn bật công tắc **Tự bật cùng Windows**, Windows đăng ký dịch vụ `LucascapeSvc` chạy ngầm ở chế độ tự động (`SERVICE_AUTO_START`).
-   - Ngay mili-giây bạn vừa đăng nhập Windows (hoặc mở khóa màn hình), dịch vụ nhận sự kiện `WTS_SESSION_LOGON` và lập tức khởi chạy `Lucascape.exe --autostart` vào đúng phiên làm việc người dùng (`winsta0\default`) với đầy đủ biến môi trường (`CreateEnvironmentBlock`) **cùng lúc với `explorer.exe`**.
+1. **Tầng đánh thức sớm (`KinoWall.exe --service`):**
+   - Khi bạn bật công tắc **Tự bật cùng Windows**, Windows đăng ký dịch vụ `KinoWallSvc` chạy ngầm ở chế độ tự động (`SERVICE_AUTO_START`).
+   - Ngay mili-giây bạn vừa đăng nhập Windows (hoặc mở khóa màn hình), dịch vụ nhận sự kiện `WTS_SESSION_LOGON` và lập tức khởi chạy `KinoWall.exe --autostart` vào đúng phiên làm việc người dùng (`winsta0\default`) với đầy đủ biến môi trường (`CreateEnvironmentBlock`) **cùng lúc với `explorer.exe`**.
 
-2. **Tầng làm nóng GPU (`Lucascape.exe --autostart`):**
+2. **Tầng làm nóng GPU (`KinoWall.exe --autostart`):**
    - Tiến trình tự nâng mức ưu tiên lên `HIGH_PRIORITY_CLASS`, khởi tạo Direct3D 11 (`ID3D11Multithread`), thiết lập tắt/mở âm lượng trước `SetSource` (tránh bị nổ tiếng) và nạp sẵn khung hình đầu tiên (`00:00.000`) vào bộ nhớ GPU ngay trong lúc Windows đang vẽ màn hình Desktop.
-   - Đồng thời, mỗi khi bạn chọn hình nền mới, Lucascape tự động tách khung hình `00:00.000` (hoặc giải mã ảnh tĩnh) ở độ phân giải gốc lưu vào `cached_first_frame.jpg` và đặt làm hình nền tĩnh của Windows (`SPI_SETDESKWALLPAPER`). Nhờ đó màn hình khóa → Desktop → hình nền chuyển tiếp mượt mà như một.
+   - Đồng thời, mỗi khi bạn chọn hình nền mới, KinoWall tự động tách khung hình `00:00.000` (hoặc giải mã ảnh tĩnh) ở độ phân giải gốc lưu vào `cached_first_frame.jpg` và đặt làm hình nền tĩnh của Windows (`SPI_SETDESKWALLPAPER`). Nhờ đó màn hình khóa → Desktop → hình nền chuyển tiếp mượt mà như một.
 
 3. **Vòng lặp bám Desktop `5ms` (`WorkerW` Hook):**
-   - Trong lúc chờ `explorer.exe` khởi tạo xong cửa sổ Desktop (`Progman` và `SHELLDLL_DefView`), Lucascape kiểm tra mỗi `5ms`.
-   - Ngay khi cửa sổ Desktop xuất hiện, Lucascape gửi thông điệp `0x052C`, tìm đúng lớp `WorkerW` nằm **ngay phía sau icon Desktop** (xử lý được cả `WorkerW` độc lập của Win10 lẫn `WorkerW`/layered child trong `Progman` trên Win11 `24H2+`), gắn bề mặt Direct3D 11 vào và cho phát video/ảnh ngay lập tức.
+   - Trong lúc chờ `explorer.exe` khởi tạo xong cửa sổ Desktop (`Progman` và `SHELLDLL_DefView`), KinoWall kiểm tra mỗi `5ms`.
+   - Ngay khi cửa sổ Desktop xuất hiện, KinoWall gửi thông điệp `0x052C`, tìm đúng lớp `WorkerW` nằm **ngay phía sau icon Desktop** (xử lý được cả `WorkerW` độc lập của Win10 lẫn `WorkerW`/layered child trong `Progman` trên Win11 `24H2+`), gắn bề mặt Direct3D 11 vào và cho phát video/ảnh ngay lập tức.
 
 4. **Tự động tiết kiệm tài nguyên:**
    - **Toàn màn hình / Chơi game:** Mỗi `500ms`, kiểm tra nếu có ứng dụng/game chạy toàn màn hình che kín màn hình chính → tạm dừng `IMFMediaEngine` và đưa luồng render vào trạng thái ngủ (`WaitForSingleObject`), giảm mức sử dụng GPU xuống **0%**.
@@ -74,8 +74,8 @@ flowchart LR
 
 ## Hướng dẫn sử dụng
 
-1. Tải trực tiếp file **`Lucascape.exe`** tại mục [**Releases**](https://github.com/lucasdeptraivodich/Lucascape/releases/latest) (hoặc tự build từ mã nguồn bên dưới), sau đó đặt vào một thư mục cố định (ví dụ `C:\Tools\Lucascape\Lucascape.exe`).
-2. Nhấp đúp mở **`Lucascape.exe`**:
+1. Tải trực tiếp file **`KinoWall.exe`** tại mục [**Releases**](https://github.com/lucasdeptraivodich/Lucascape/releases/latest) (hoặc tự build từ mã nguồn bên dưới), sau đó đặt vào một thư mục cố định (ví dụ `C:\Tools\KinoWall\KinoWall.exe`).
+2. Nhấp đúp mở **`KinoWall.exe`**:
    - **Thêm hình nền:** Kéo-thả trực tiếp video / ảnh vào cửa sổ, hoặc bấm nút **+ Thêm hình nền**.
    - **Đổi / gán màn hình / xóa hình nền:** Bấm thẻ để áp dụng cho màn hình đang chọn (hoặc chuột phải vào thẻ để gán nhanh từng màn hình); rê chuột vào thẻ và bấm dấu **×** ở góc trên để xóa.
    - **Tự khởi động cùng Windows (0ms):** Bật công tắc **Tự bật cùng Windows** ở thanh dưới và bấm **Yes** ở hộp thoại quyền Admin (UAC).
@@ -83,9 +83,9 @@ flowchart LR
      - **Tự dừng khi toàn màn hình:** Tự dừng khi chơi game / xem phim toàn màn hình (chọn phạm vi màn đang dùng hoặc mọi màn hình, kèm cửa sổ phóng to hay không).
      - **Tạm dừng khi dùng Pin:** Tự dừng khi rút sạc dùng pin laptop.
      - **Đồng bộ màn hình khóa:** Tự đồng bộ khung hình lên màn hình khóa Windows.
-3. Bấm dấu **`[X]`** để ẩn cửa sổ xuống **System Tray** (khay đồng hồ góc dưới bên phải) trong khi hình nền vẫn chạy. Nhấp vào icon ở khay để mở lại, hoặc chuột phải → **Thoát Lucascape** để thoát hẳn.
+3. Bấm dấu **`[X]`** để ẩn cửa sổ xuống **System Tray** (khay đồng hồ góc dưới bên phải) trong khi hình nền vẫn chạy. Nhấp vào icon ở khay để mở lại, hoặc chuột phải → **Thoát KinoWall** để thoát hẳn.
 
-> **Nơi lưu dữ liệu người dùng:** Cấu hình và thư viện thumbnail (`320px`) được lưu tại `%LocalAppData%\Lucascape\`.
+> **Nơi lưu dữ liệu người dùng:** Cấu hình và thư viện thumbnail (`320px`) được lưu tại `%LocalAppData%\KinoWall\`.
 
 ---
 
@@ -102,26 +102,26 @@ cmake -S . -B build -G "Visual Studio 17 2022" -A x64
 cmake --build build --config Release --parallel
 ```
 
-File thành phẩm độc lập sẽ được tạo tại: **`dist\Lucascape.exe`**.
+File thành phẩm độc lập sẽ được tạo tại: **`dist\KinoWall.exe`**.
 
 ---
 
 ## Cấu trúc mã nguồn
 
 ```text
-Lucascape/
+KinoWall/
 ├── assets/
-│   ├── lucascape.ico       # Icon đa kích thước (16..256) nhúng vào EXE & Tray
-│   └── lucascape.png
+│   ├── kinowall.ico       # Icon đa kích thước (16..256) nhúng vào EXE & Tray
+│   └── kinowall.png
 ├── src/
 │   ├── app.rc                    # Resource script nhúng icon
 │   ├── resource.h
 │   ├── main.cpp                  # Điểm vào wWinMain (--service / --autostart / GUI), pre-warm & 5ms attach
 │   ├── common/
 │   │   ├── win_helpers.h         # RAII COM/BSTR/PROPVARIANT & hàm xả RAM
-│   │   └── config_manager.h/.cpp # Đọc/ghi %LocalAppData%\Lucascape\config.json
+│   │   └── config_manager.h/.cpp # Đọc/ghi %LocalAppData%\KinoWall\config.json
 │   ├── service/
-│   │   └── service_main.h/.cpp   # Windows Service LucascapeSvc (Session 0 -> CreateProcessAsUserW)
+│   │   └── service_main.h/.cpp   # Windows Service KinoWallSvc (Session 0 -> CreateProcessAsUserW)
 │   ├── engine/
 │   │   ├── desktop_hook.h/.cpp   # Tìm & gắn WorkerW (Win10 & Win11 24H2+), kiểm tra fullscreen/pin
 │   │   ├── media_engine.h/.cpp   # Bộ phát D3D11 + IMFMediaEngine (1 render target tái sử dụng)

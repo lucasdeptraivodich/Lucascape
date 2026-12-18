@@ -10,6 +10,7 @@
 #include <filesystem>
 #include <mutex>
 #include <string>
+#include <vector>
 
 namespace velodesk {
 namespace {
@@ -86,13 +87,14 @@ void QueueSessionLaunch(DWORD sessionId) {
     }
 }
 
-void LaunchLucascapeInSession(DWORD sessionId) {
+void LaunchKinoWallInSession(DWORD sessionId) {
     if (sessionId == 0 || sessionId == 0xFFFFFFFF) {
         return;
     }
 
+    std::error_code ec;
     const std::filesystem::path exePath = GetExecutablePath();
-    if (exePath.empty() || !std::filesystem::exists(exePath)) {
+    if (exePath.empty() || !std::filesystem::exists(exePath, ec)) {
         return;
     }
 
@@ -102,7 +104,7 @@ void LaunchLucascapeInSession(DWORD sessionId) {
 
     // Retry briefly if LSA has not finished publishing the interactive token at logon millisecond 0.
     HANDLE userToken = nullptr;
-    for (int attempt = 0; attempt < 12; ++attempt) {
+    for (int attempt = 0; attempt < 20; ++attempt) {
         if (::WTSQueryUserToken(sessionId, &userToken) && userToken != nullptr) {
             break;
         }
@@ -110,7 +112,7 @@ void LaunchLucascapeInSession(DWORD sessionId) {
         if (err != ERROR_NO_TOKEN && err != ERROR_NOT_FOUND) {
             break;
         }
-        if (g_stopEvent && ::WaitForSingleObject(g_stopEvent, 25) == WAIT_OBJECT_0) {
+        if (g_stopEvent && ::WaitForSingleObject(g_stopEvent, 50) == WAIT_OBJECT_0) {
             return;
         }
     }
@@ -131,7 +133,7 @@ void LaunchLucascapeInSession(DWORD sessionId) {
     }
 
     // Mandatory environment & desktop setup so %LocalAppData% resolves to the logged-in user's profile
-    // and Lucascape.exe renders on the interactive desktop (winsta0\default).
+    // and KinoWall.exe renders on the interactive desktop (winsta0\default).
     LPVOID envBlock = nullptr;
     const BOOL hasEnv = ::CreateEnvironmentBlock(&envBlock, primaryToken, FALSE);
 
@@ -236,7 +238,7 @@ void WINAPI ServiceMain(DWORD /*argc*/, LPWSTR* /*argv*/) {
                     sessionId = g_pendingSessions.front();
                     g_pendingSessions.pop_front();
                 }
-                LaunchLucascapeInSession(sessionId);
+                LaunchKinoWallInSession(sessionId);
             }
         } else {
             break;
@@ -293,7 +295,7 @@ int RunAsWindowsService() {
     return 0;
 }
 
-bool InstallLucascapeService(std::wstring* outError) {
+bool InstallKinoWallService(std::wstring* outError) {
     SC_HANDLE scm = ::OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CREATE_SERVICE);
     if (!scm) {
         if (outError) {
@@ -304,6 +306,7 @@ bool InstallLucascapeService(std::wstring* outError) {
     }
 
     // Clean up legacy services if previously installed.
+    static_cast<void>(StopAndDeleteServiceByName(scm, kLegacyLucascapeServiceName, nullptr));
     static_cast<void>(StopAndDeleteServiceByName(scm, kLegacyLucasWallpaperServiceName, nullptr));
     static_cast<void>(StopAndDeleteServiceByName(scm, kLegacyVeloDeskServiceName, nullptr));
     static_cast<void>(StopAndDeleteServiceByName(scm, kLegacyZeroFrameServiceName, nullptr));
@@ -347,7 +350,7 @@ bool InstallLucascapeService(std::wstring* outError) {
 
     SERVICE_DESCRIPTIONW desc{};
     desc.lpDescription = const_cast<LPWSTR>(
-        L"Launches Lucascape.exe into user sessions immediately at logon for 0ms live wallpaper startup.");
+        L"Launches KinoWall.exe into user sessions immediately at logon for 0ms live wallpaper startup.");
     ::ChangeServiceConfig2W(svc, SERVICE_CONFIG_DESCRIPTION, &desc);
 
     ::StartServiceW(svc, 0, nullptr);
@@ -356,7 +359,7 @@ bool InstallLucascapeService(std::wstring* outError) {
     return true;
 }
 
-bool UninstallLucascapeService(std::wstring* outError) {
+bool UninstallKinoWallService(std::wstring* outError) {
     SC_HANDLE scm = ::OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
     if (!scm) {
         if (outError) {
@@ -366,7 +369,8 @@ bool UninstallLucascapeService(std::wstring* outError) {
         return false;
     }
 
-    // Clean up LucascapeSvc and any legacy services.
+    // Clean up KinoWallSvc and any legacy services.
+    static_cast<void>(StopAndDeleteServiceByName(scm, kLegacyLucascapeServiceName, nullptr));
     static_cast<void>(StopAndDeleteServiceByName(scm, kLegacyLucasWallpaperServiceName, nullptr));
     static_cast<void>(StopAndDeleteServiceByName(scm, kLegacyVeloDeskServiceName, nullptr));
     static_cast<void>(StopAndDeleteServiceByName(scm, kLegacyZeroFrameServiceName, nullptr));
@@ -375,14 +379,87 @@ bool UninstallLucascapeService(std::wstring* outError) {
     return ok;
 }
 
-bool IsLucascapeServiceInstalled() noexcept {
+bool IsServiceBinaryPathMatching(
+    std::wstring_view serviceBinaryPath,
+    std::wstring_view currentExePath) {
+
+    auto trimLeading = [](std::wstring_view s) {
+        while (!s.empty() && (s.front() == L' ' || s.front() == L'\t')) {
+            s.remove_prefix(1);
+        }
+        return s;
+    };
+
+    serviceBinaryPath = trimLeading(serviceBinaryPath);
+    if (serviceBinaryPath.empty() || currentExePath.empty()) {
+        return false;
+    }
+
+    std::wstring_view exeToken;
+    std::wstring_view rest;
+    if (serviceBinaryPath.front() == L'"') {
+        serviceBinaryPath.remove_prefix(1);
+        const size_t closeQuote = serviceBinaryPath.find(L'"');
+        if (closeQuote == std::wstring_view::npos) {
+            return false;
+        }
+        exeToken = serviceBinaryPath.substr(0, closeQuote);
+        rest = serviceBinaryPath.substr(closeQuote + 1);
+    } else {
+        const size_t sp = serviceBinaryPath.find_first_of(L" \t");
+        exeToken = (sp == std::wstring_view::npos) ? serviceBinaryPath : serviceBinaryPath.substr(0, sp);
+        rest = (sp == std::wstring_view::npos) ? std::wstring_view{} : serviceBinaryPath.substr(sp);
+    }
+
+    const std::wstring normService = std::filesystem::path(exeToken).lexically_normal().wstring();
+    const std::wstring normCurrent = std::filesystem::path(currentExePath).lexically_normal().wstring();
+    if (normService.empty() || ::_wcsicmp(normService.c_str(), normCurrent.c_str()) != 0) {
+        return false;
+    }
+
+    rest = trimLeading(rest);
+    return rest.size() >= 9 &&
+           ::_wcsnicmp(rest.data(), L"--service", 9) == 0 &&
+           (rest.size() == 9 || rest[9] == L' ' || rest[9] == L'\t');
+}
+
+ServiceRegistrationState QueryKinoWallServiceState() noexcept {
     SC_HANDLE scm = ::OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
-    if (!scm) return false;
-    SC_HANDLE svc = ::OpenServiceW(scm, kServiceName, SERVICE_QUERY_STATUS);
-    const bool installed = (svc != nullptr);
-    if (svc) ::CloseServiceHandle(svc);
+    if (!scm) {
+        return ServiceRegistrationState::NotInstalled;
+    }
+    SC_HANDLE svc = ::OpenServiceW(scm, kServiceName, SERVICE_QUERY_CONFIG | SERVICE_QUERY_STATUS);
+    if (!svc) {
+        ::CloseServiceHandle(scm);
+        return ServiceRegistrationState::NotInstalled;
+    }
+
+    ServiceRegistrationState state = ServiceRegistrationState::NeedsRepair;
+    DWORD bytesNeeded = 0;
+    ::QueryServiceConfigW(svc, nullptr, 0, &bytesNeeded);
+    if (::GetLastError() == ERROR_INSUFFICIENT_BUFFER && bytesNeeded >= sizeof(QUERY_SERVICE_CONFIGW)) {
+        std::vector<BYTE> buf(bytesNeeded);
+        auto* cfg = reinterpret_cast<QUERY_SERVICE_CONFIGW*>(buf.data());
+        if (::QueryServiceConfigW(svc, cfg, bytesNeeded, &bytesNeeded) && cfg->lpBinaryPathName) {
+            try {
+                const std::wstring selfExe = GetExecutablePath().wstring();
+                if (cfg->dwStartType != SERVICE_DISABLED &&
+                    IsServiceBinaryPathMatching(cfg->lpBinaryPathName, selfExe)) {
+                    state = ServiceRegistrationState::Healthy;
+                }
+            } catch (...) {
+                state = ServiceRegistrationState::NeedsRepair;
+            }
+        }
+    }
+
+    ::CloseServiceHandle(svc);
     ::CloseServiceHandle(scm);
-    return installed;
+    return state;
+}
+
+bool IsKinoWallServiceInstalled() noexcept {
+    return QueryKinoWallServiceState() == ServiceRegistrationState::Healthy;
 }
 
 }  // namespace velodesk

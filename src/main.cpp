@@ -1,4 +1,5 @@
 #include "common/config_manager.h"
+#include "common/crash_guard.h"
 #include "common/win_helpers.h"
 #include "engine/desktop_hook.h"
 #include "engine/frame_extractor.h"
@@ -15,6 +16,7 @@
 #include <algorithm>
 #include <cwchar>
 #include <cwctype>
+#include <exception>
 #include <filesystem>
 #include <memory>
 #include <string>
@@ -40,13 +42,19 @@ constexpr UINT kGuiTrimDelayMs = 1500;
 enum class LaunchMode {
     InteractiveGui = 0,
     AutostartBackground,
+    Recovered,
     WindowsService,
     InstallService,
     UninstallService
 };
 
+struct ImportBatchEntry {
+    velodesk::WallpaperItem item;
+    std::wstring stagedSourcePath;
+};
+
 struct ImportBatchResultPayload {
-    std::vector<velodesk::WallpaperItem> addedItems;
+    std::vector<ImportBatchEntry> entries;
     std::wstring firstError;
 };
 
@@ -66,7 +74,7 @@ struct MediaPlayerSlot {
     std::unique_ptr<velodesk::MediaEnginePlayer> player;
 };
 
-struct LucascapeApp {
+struct KinoWallApp {
     HINSTANCE hInstance = nullptr;
     HWND controlHwnd = nullptr;
     UINT taskbarCreatedMsg = 0;
@@ -87,8 +95,11 @@ struct LucascapeApp {
     bool batteryPaused = false;
     bool sessionLocked = false;
     bool serviceInstalled = false;
+    velodesk::ServiceRegistrationState serviceState = velodesk::ServiceRegistrationState::NotInstalled;
     bool serviceToggleBusy = false;
     bool bootSettlePending = false;
+    bool topologyRebuilding = false;
+    bool topologyRebuildQueued = false;
     int attachPollTicks = 0;
     int monitorCheckTicks = 0;
     velodesk::FullscreenEvaluation lastFullscreen;
@@ -110,6 +121,10 @@ struct LucascapeApp {
         }
         if (::_wcsicmp(argv[i], L"--autostart") == 0) {
             mode = LaunchMode::AutostartBackground;
+            break;
+        }
+        if (::_wcsicmp(argv[i], L"--recovered") == 0) {
+            mode = LaunchMode::Recovered;
             break;
         }
         if (::_wcsicmp(argv[i], L"--install-service") == 0) {
@@ -293,39 +308,25 @@ void ResolveMonitorTargetForConfig(
     return true;
 }
 
-[[nodiscard]] bool AnySlotReady(const LucascapeApp& app) noexcept {
+[[nodiscard]] bool AnySlotReady(const KinoWallApp& app) noexcept {
     for (const auto& slot : app.playerSlots) {
-        if (slot->player && slot->player->IsReady()) {
+        if (slot && slot->player && slot->player->IsReady()) {
             return true;
         }
     }
     return false;
 }
 
-[[nodiscard]] bool AnySlotError(const LucascapeApp& app) noexcept {
+[[nodiscard]] bool AnySlotError(const KinoWallApp& app) noexcept {
     for (const auto& slot : app.playerSlots) {
-        if (slot->player && slot->player->HasError()) {
+        if (slot && slot->player && slot->player->HasError()) {
             return true;
         }
     }
     return false;
 }
 
-void ApplySlotAudioStates(LucascapeApp& app) {
-    bool audioAssigned = false;
-    for (auto& slot : app.playerSlots) {
-        if (!slot->player || slot->isStaticImage) {
-            continue;
-        }
-        const bool allowSound = !audioAssigned && !app.config.muted;
-        slot->player->SetMuted(!allowSound, app.config.volume);
-        if (!audioAssigned) {
-            audioAssigned = true;
-        }
-    }
-}
-
-void UpdateEffectivePlayback(LucascapeApp& app) {
+void UpdateEffectivePlayback(KinoWallApp& app) {
     if (app.playerSlots.empty()) {
         return;
     }
@@ -340,13 +341,12 @@ void UpdateEffectivePlayback(LucascapeApp& app) {
 
     const bool globalPause =
         !allAttached ||
-        app.config.userPaused ||
         app.batteryPaused ||
         app.sessionLocked ||
         pauseFullscreenGlobal;
 
     for (auto& slot : app.playerSlots) {
-        if (!slot->player) {
+        if (!slot || !slot->player) {
             continue;
         }
         std::vector<std::wstring> occludedKeys;
@@ -367,7 +367,7 @@ void UpdateEffectivePlayback(LucascapeApp& app) {
     }
 }
 
-void RefreshMissingCache(LucascapeApp& app) {
+void RefreshMissingCache(KinoWallApp& app) {
     app.missingWallpaperIds.clear();
     std::error_code ec;
     for (const auto& item : app.config.library) {
@@ -419,7 +419,7 @@ LRESULT CALLBACK RenderSurfaceWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
     }
 }
 
-void RebuildPlaybackTopology(LucascapeApp& app) {
+void RebuildPlaybackTopologyOnce(KinoWallApp& app) {
     app.monitors = velodesk::DesktopHook::EnumerateMonitors();
     size_t primaryIdx = 0;
     for (size_t i = 0; i < app.monitors.size(); ++i) {
@@ -456,7 +456,7 @@ void RebuildPlaybackTopology(LucascapeApp& app) {
             ::KillTimer(app.controlHwnd, kAttachTimerId);
         }
         for (auto& slot : app.playerSlots) {
-            if (slot->player) {
+            if (slot && slot->player) {
                 slot->player->Shutdown();
             }
         }
@@ -476,7 +476,6 @@ void RebuildPlaybackTopology(LucascapeApp& app) {
         AllSurfacesAttached(app.surfaces) || app.desktopHook.TryAttachAllToDesktop(app.surfaces);
     const bool startPlayingNow =
         attachedNow &&
-        !app.config.userPaused &&
         !app.fullscreenPaused &&
         !app.batteryPaused &&
         !app.sessionLocked;
@@ -527,19 +526,25 @@ void RebuildPlaybackTopology(LucascapeApp& app) {
         }
     }
 
+    // Take ownership of existing slots locally so re-entrant WM_PAINT / queryStatus
+    // calls during SyncOutputs/LoadSource never observe moved-from null slots in app.playerSlots.
+    std::vector<std::unique_ptr<MediaPlayerSlot>> oldSlots = std::move(app.playerSlots);
+    app.playerSlots.clear();
+
     std::vector<std::unique_ptr<MediaPlayerSlot>> nextSlots;
     nextSlots.resize(groups.size());
-    std::vector<size_t> assignedOldIdx(groups.size(), app.playerSlots.size());
-    std::vector<bool> oldUsed(app.playerSlots.size(), false);
+    std::vector<size_t> assignedOldIdx(groups.size(), oldSlots.size());
+    std::vector<bool> oldUsed(oldSlots.size(), false);
     std::vector<bool> needLoadSource(groups.size(), false);
 
-    // Pass 1a: Keep slots already presenting the exact same mediaPath & mode.
+    // Pass 1a: Keep healthy slots already presenting the exact same mediaPath & mode.
     for (size_t gi = 0; gi < groups.size(); ++gi) {
         const auto& grp = groups[gi];
-        for (size_t si = 0; si < app.playerSlots.size(); ++si) {
-            if (!oldUsed[si] && app.playerSlots[si] && app.playerSlots[si]->player &&
-                app.playerSlots[si]->isStaticImage == grp.isStaticImage &&
-                ::_wcsicmp(app.playerSlots[si]->mediaPath.c_str(), grp.mediaPath.c_str()) == 0) {
+        for (size_t si = 0; si < oldSlots.size(); ++si) {
+            if (!oldUsed[si] && oldSlots[si] && oldSlots[si]->player &&
+                !oldSlots[si]->player->HasError() &&
+                oldSlots[si]->isStaticImage == grp.isStaticImage &&
+                ::_wcsicmp(oldSlots[si]->mediaPath.c_str(), grp.mediaPath.c_str()) == 0) {
                 oldUsed[si] = true;
                 assignedOldIdx[gi] = si;
                 break;
@@ -549,20 +554,20 @@ void RebuildPlaybackTopology(LucascapeApp& app) {
 
     // Pass 1b: Reuse unclaimed healthy slots (preferring overlapping monitorKeys so SwapChains stay intact).
     for (size_t gi = 0; gi < groups.size(); ++gi) {
-        if (assignedOldIdx[gi] < app.playerSlots.size()) {
+        if (assignedOldIdx[gi] < oldSlots.size()) {
             continue;
         }
-        size_t overlapCandidate = app.playerSlots.size();
-        size_t fallbackCandidate = app.playerSlots.size();
-        for (size_t si = 0; si < app.playerSlots.size(); ++si) {
-            if (oldUsed[si] || !app.playerSlots[si] || !app.playerSlots[si]->player ||
-                app.playerSlots[si]->player->HasError()) {
+        size_t overlapCandidate = oldSlots.size();
+        size_t fallbackCandidate = oldSlots.size();
+        for (size_t si = 0; si < oldSlots.size(); ++si) {
+            if (oldUsed[si] || !oldSlots[si] || !oldSlots[si]->player ||
+                oldSlots[si]->player->HasError()) {
                 continue;
             }
-            if (fallbackCandidate == app.playerSlots.size()) {
+            if (fallbackCandidate == oldSlots.size()) {
                 fallbackCandidate = si;
             }
-            const auto& oldKeys = app.playerSlots[si]->monitorKeys;
+            const auto& oldKeys = oldSlots[si]->monitorKeys;
             const bool sharesMonitor = std::any_of(
                 groups[gi].monitorKeys.begin(), groups[gi].monitorKeys.end(),
                 [&](const std::wstring& k) {
@@ -573,8 +578,8 @@ void RebuildPlaybackTopology(LucascapeApp& app) {
                 break;
             }
         }
-        const size_t chosen = overlapCandidate < app.playerSlots.size() ? overlapCandidate : fallbackCandidate;
-        if (chosen < app.playerSlots.size()) {
+        const size_t chosen = overlapCandidate < oldSlots.size() ? overlapCandidate : fallbackCandidate;
+        if (chosen < oldSlots.size()) {
             oldUsed[chosen] = true;
             assignedOldIdx[gi] = chosen;
             needLoadSource[gi] = true;
@@ -582,14 +587,14 @@ void RebuildPlaybackTopology(LucascapeApp& app) {
     }
 
     // Pass 2: Release surplus slots & unneeded HWNDs BEFORE any SyncOutputs attaches a SwapChain.
-    for (size_t si = 0; si < app.playerSlots.size(); ++si) {
-        if (!oldUsed[si] && app.playerSlots[si] && app.playerSlots[si]->player) {
-            app.playerSlots[si]->player->Shutdown();
+    for (size_t si = 0; si < oldSlots.size(); ++si) {
+        if (!oldUsed[si] && oldSlots[si] && oldSlots[si]->player) {
+            oldSlots[si]->player->Shutdown();
         }
     }
     for (size_t gi = 0; gi < groups.size(); ++gi) {
         const size_t si = assignedOldIdx[gi];
-        if (si >= app.playerSlots.size()) {
+        if (si >= oldSlots.size()) {
             continue;
         }
         std::vector<HWND> keepHwnds;
@@ -597,18 +602,16 @@ void RebuildPlaybackTopology(LucascapeApp& app) {
         for (const auto& desc : groups[gi].outputs) {
             keepHwnds.push_back(desc.hwnd);
         }
-        app.playerSlots[si]->player->ReleaseOutputsExcept(keepHwnds);
+        oldSlots[si]->player->ReleaseOutputsExcept(keepHwnds);
     }
 
     // Pass 3: Attach outputs & swap/load sources cleanly with zero HWND SwapChain collisions.
-    auto applyGroupMedia = [&](velodesk::MediaEnginePlayer& player, const DesiredGroup& grp, bool soundOwner) -> bool {
+    auto applyGroupMedia = [&](velodesk::MediaEnginePlayer& player, const DesiredGroup& grp) -> bool {
         if (grp.isStaticImage) {
             return player.LoadStillImage(grp.mediaPath, app.config.fillModeCrop, &err);
         }
         return player.LoadSource(
             grp.mediaPath,
-            !soundOwner,
-            app.config.volume,
             app.config.fillModeCrop,
             startPlayingNow,
             &err);
@@ -616,17 +619,16 @@ void RebuildPlaybackTopology(LucascapeApp& app) {
 
     for (size_t gi = 0; gi < groups.size(); ++gi) {
         const auto& grp = groups[gi];
-        const bool soundOwner = (gi == 0) && !grp.isStaticImage && !app.config.muted;
         const size_t si = assignedOldIdx[gi];
 
-        if (si < app.playerSlots.size()) {
-            auto slot = std::move(app.playerSlots[si]);
+        if (si < oldSlots.size()) {
+            auto slot = std::move(oldSlots[si]);
             slot->mediaPath = grp.mediaPath;
             slot->isStaticImage = grp.isStaticImage;
             slot->monitorKeys = grp.monitorKeys;
             bool ok = slot->player->SyncOutputs(grp.outputs);
             if (ok && needLoadSource[gi]) {
-                ok = applyGroupMedia(*slot->player, grp, soundOwner);
+                ok = applyGroupMedia(*slot->player, grp);
             }
             if (ok) {
                 nextSlots[gi] = std::move(slot);
@@ -642,7 +644,7 @@ void RebuildPlaybackTopology(LucascapeApp& app) {
         slot->player = std::make_unique<velodesk::MediaEnginePlayer>();
         if (slot->player->Initialize(&err)) {
             if (slot->player->SyncOutputs(grp.outputs)) {
-                static_cast<void>(applyGroupMedia(*slot->player, grp, soundOwner));
+                static_cast<void>(applyGroupMedia(*slot->player, grp));
                 nextSlots[gi] = std::move(slot);
             } else {
                 slot->player->Shutdown();
@@ -655,15 +657,31 @@ void RebuildPlaybackTopology(LucascapeApp& app) {
         nextSlots.end());
     app.playerSlots = std::move(nextSlots);
 
-    ApplySlotAudioStates(app);
     UpdateEffectivePlayback(app);
 }
 
-const velodesk::WallpaperItem* FindActiveLibraryItem(const LucascapeApp& app) noexcept {
+void RebuildPlaybackTopology(KinoWallApp& app) {
+    if (app.topologyRebuilding) {
+        app.topologyRebuildQueued = true;
+        return;
+    }
+    struct RebuildScopeGuard {
+        bool& active;
+        ~RebuildScopeGuard() { active = false; }
+    };
+    app.topologyRebuilding = true;
+    RebuildScopeGuard guard{app.topologyRebuilding};
+    do {
+        app.topologyRebuildQueued = false;
+        RebuildPlaybackTopologyOnce(app);
+    } while (app.topologyRebuildQueued);
+}
+
+const velodesk::WallpaperItem* FindActiveLibraryItem(const KinoWallApp& app) noexcept {
     return FindLibraryItemConst(app.config, app.config.activeId);
 }
 
-[[nodiscard]] bool HasActiveSource(const LucascapeApp& app) noexcept {
+[[nodiscard]] bool HasActiveSource(const KinoWallApp& app) noexcept {
     if (!app.config.activeVideoPath.empty()) {
         return true;
     }
@@ -671,7 +689,7 @@ const velodesk::WallpaperItem* FindActiveLibraryItem(const LucascapeApp& app) no
     return activeItem && !activeItem->PrimarySourcePath().empty();
 }
 
-void ApplyWallpaperItemMedia(LucascapeApp& app, const velodesk::WallpaperItem& item) {
+void ApplyWallpaperItemMedia(KinoWallApp& app, const velodesk::WallpaperItem& item) {
     velodesk::WallpaperApplyRequest req;
     req.wallpaperId = item.id;
     req.stillImagePath = item.stillImagePath;
@@ -687,33 +705,50 @@ void ApplyWallpaperItemMedia(LucascapeApp& app, const velodesk::WallpaperItem& i
     velodesk::ApplyWallpaperFromSourceAsync(std::move(req));
 }
 
-void ScheduleLockScreenSync(
-    LucascapeApp& app,
-    bool onlyIfNeeded,
-    bool allowRegenerateCache,
-    bool userInitiated) {
+void EnsureWallpaperCacheUpToDate(
+    KinoWallApp& app,
+    bool allowLockSync,
+    bool forceRefresh = false,
+    bool userInitiated = false) {
 
-    if (!app.config.syncLockScreen || !HasActiveSource(app) || app.activeFileMissing) {
+    if (!HasActiveSource(app) || app.activeFileMissing) {
         return;
     }
-    const velodesk::WallpaperItem* activeItem = FindActiveLibraryItem(app);
 
+    const bool versionOutdated = (app.config.cacheFormatVersion < velodesk::kCurrentCacheFormatVersion);
+    const bool needCache = forceRefresh || versionOutdated;
+    const bool needLockCheck = allowLockSync && app.config.syncLockScreen;
+    if (!needCache && !needLockCheck) {
+        return;
+    }
+
+    const bool lockMatches =
+        !needCache &&
+        !app.config.activeId.empty() &&
+        (app.config.syncedLockWallpaperId == app.config.activeId);
+
+    const velodesk::WallpaperItem* activeItem = FindActiveLibraryItem(app);
     velodesk::WallpaperApplyRequest req;
     req.wallpaperId = app.config.activeId;
     req.stillImagePath = activeItem ? activeItem->stillImagePath : std::wstring{};
     req.videoPath = app.config.activeVideoPath;
     req.fallbackThumbPath = app.config.activeThumbPath;
     req.cachedImagePath = velodesk::ConfigManager::GetCachedWallpaperPath().wstring();
-    req.syncLockScreen = true;
-    req.onlyIfLockTargetDiffers = onlyIfNeeded;
-    req.regenerateCache = allowRegenerateCache;
-    req.alwaysApplyDesktop = false;
+    req.syncLockScreen = needLockCheck;
+    req.onlyIfLockTargetDiffers = lockMatches;
+    req.regenerateCache = needCache;
+    req.alwaysApplyDesktop = versionOutdated;
     req.userInitiated = userInitiated;
     req.notifyHwnd = app.controlHwnd;
     velodesk::ApplyWallpaperFromSourceAsync(std::move(req));
+
+    if (versionOutdated && !needLockCheck) {
+        app.config.cacheFormatVersion = velodesk::kCurrentCacheFormatVersion;
+        velodesk::ConfigManager::Save(app.config);
+    }
 }
 
-void OpenControlGui(LucascapeApp& app) {
+void OpenControlGui(KinoWallApp& app) {
     if (app.controlHwnd) {
         ::KillTimer(app.controlHwnd, kGuiTrimTimerId);
     }
@@ -727,6 +762,8 @@ void OpenControlGui(LucascapeApp& app) {
         RebuildPlaybackTopology(app);
     }
     RefreshMissingCache(app);
+    app.serviceState = velodesk::QueryKinoWallServiceState();
+    app.serviceInstalled = (app.serviceState == velodesk::ServiceRegistrationState::Healthy);
     app.gui.Show();
 
     if (app.activeFileMissing) {
@@ -735,20 +772,10 @@ void OpenControlGui(LucascapeApp& app) {
         return;
     }
 
-    if (app.config.syncLockScreen && HasActiveSource(app)) {
-        const bool cacheUpToDate =
-            (app.config.cacheFormatVersion >= velodesk::kCurrentCacheFormatVersion) &&
-            !app.config.activeId.empty() &&
-            (app.config.syncedLockWallpaperId == app.config.activeId);
-        ScheduleLockScreenSync(
-            app,
-            /*onlyIfNeeded=*/cacheUpToDate,
-            /*allowRegenerateCache=*/!cacheUpToDate,
-            /*userInitiated=*/false);
-    }
+    EnsureWallpaperCacheUpToDate(app, /*allowLockSync=*/true);
 }
 
-void ActivateWallpaperItem(LucascapeApp& app, const velodesk::WallpaperItem& item, int targetMonitorIndex) {
+void ActivateWallpaperItem(KinoWallApp& app, const velodesk::WallpaperItem& item, int targetMonitorIndex) {
     std::error_code ec;
     const std::wstring& srcPath = item.PrimarySourcePath();
     const bool mediaExists = !srcPath.empty() && std::filesystem::exists(srcPath, ec);
@@ -816,6 +843,7 @@ void ActivateWallpaperItem(LucascapeApp& app, const velodesk::WallpaperItem& ite
         app.config.activeThumbPath = item.thumbPath;
         app.config.syncedLockWallpaperId.clear();
         app.config.cacheFormatVersion = velodesk::kCurrentCacheFormatVersion;
+        velodesk::SetCrashGuardActiveContext(item.id.c_str());
     }
 
     velodesk::ConfigManager::Save(app.config);
@@ -828,7 +856,22 @@ void ActivateWallpaperItem(LucascapeApp& app, const velodesk::WallpaperItem& ite
     app.gui.Refresh();
 }
 
-void ProcessDroppedOrPickedInputs(LucascapeApp& app, const std::vector<std::wstring>& rawPaths) {
+void ReleasePlayerSlotsForMedia(KinoWallApp& app, const std::wstring& mediaPath) {
+    if (mediaPath.empty()) {
+        return;
+    }
+    for (auto& slot : app.playerSlots) {
+        if (slot && slot->player && ::_wcsicmp(slot->mediaPath.c_str(), mediaPath.c_str()) == 0) {
+            slot->player->Shutdown();
+            slot.reset();
+        }
+    }
+    app.playerSlots.erase(
+        std::remove_if(app.playerSlots.begin(), app.playerSlots.end(), [](const auto& s) { return !s; }),
+        app.playerSlots.end());
+}
+
+void ProcessDroppedOrPickedInputs(KinoWallApp& app, const std::vector<std::wstring>& rawPaths) {
     if (rawPaths.empty()) {
         return;
     }
@@ -840,108 +883,132 @@ void ProcessDroppedOrPickedInputs(LucascapeApp& app, const std::vector<std::wstr
     HWND ctrlHwnd = app.controlHwnd;
 
     std::thread([rawPaths, libraryDir, mediaDir, ctrlHwnd]() {
-        // Prioritize still photos (.heic/.jpg/.jpeg) before videos (.mov/.mp4) so dropping a
-        // Live Photo pair together preserves its LIVE metadata rather than treating .mov standalone.
-        std::vector<std::filesystem::path> ordered;
-        ordered.reserve(rawPaths.size());
-        for (const auto& p : rawPaths) {
-            ordered.emplace_back(p);
-        }
-        std::stable_sort(ordered.begin(), ordered.end(), [](const std::filesystem::path& a, const std::filesystem::path& b) {
-            return IsStillPhotoExt(velodesk::LowerFileExtension(a)) && !IsStillPhotoExt(velodesk::LowerFileExtension(b));
-        });
-
         auto payload = std::make_unique<ImportBatchResultPayload>();
-        std::unordered_set<std::wstring> batchResolvedIds;
-
-        for (const auto& inputPath : ordered) {
-            std::error_code ec;
-            const std::filesystem::path absInput = std::filesystem::absolute(inputPath, ec);
-            if (!std::filesystem::exists(absInput, ec) || std::filesystem::is_directory(absInput, ec)) {
-                continue;
+        try {
+            // Prioritize still photos (.heic/.jpg/.jpeg) before videos (.mov/.mp4) so dropping a
+            // Live Photo pair together preserves its LIVE metadata rather than treating .mov standalone.
+            std::vector<std::filesystem::path> ordered;
+            ordered.reserve(rawPaths.size());
+            for (const auto& p : rawPaths) {
+                ordered.emplace_back(p);
             }
+            std::stable_sort(ordered.begin(), ordered.end(), [](const std::filesystem::path& a, const std::filesystem::path& b) {
+                return IsStillPhotoExt(velodesk::LowerFileExtension(a)) && !IsStillPhotoExt(velodesk::LowerFileExtension(b));
+            });
 
-            const std::wstring ext = velodesk::LowerFileExtension(absInput);
-            std::filesystem::path resolvedVideo;
-            std::filesystem::path resolvedStill;
-            bool isLivePhoto = false;
+            std::unordered_set<std::wstring> batchResolvedIds;
 
-            if (IsVideoExt(ext)) {
-                resolvedVideo = absInput;
-            } else if (IsStillPhotoExt(ext)) {
-                const std::filesystem::path pairedMov =
-                    IsLivePhotoStillExt(ext) ? FindPairedMovInSameDir(absInput) : std::filesystem::path{};
-                if (!pairedMov.empty()) {
-                    resolvedVideo = std::filesystem::absolute(pairedMov, ec);
-                    resolvedStill = absInput;
-                    isLivePhoto = true;
-                } else {
-                    resolvedVideo.clear();
-                    resolvedStill = absInput;
-                    isLivePhoto = false;
+            for (const auto& inputPath : ordered) {
+                std::error_code ec;
+                const std::filesystem::path absInput = std::filesystem::absolute(inputPath, ec);
+                if (!std::filesystem::exists(absInput, ec) || std::filesystem::is_directory(absInput, ec)) {
+                    continue;
                 }
-            } else {
-                continue;
-            }
 
-            const std::filesystem::path& idSource = !resolvedVideo.empty() ? resolvedVideo : resolvedStill;
-            const std::wstring id = velodesk::ConfigManager::MakeWallpaperId(idSource.wstring());
-            if (!batchResolvedIds.insert(id).second) {
-                continue;
-            }
+                const std::wstring ext = velodesk::LowerFileExtension(absInput);
+                std::filesystem::path resolvedVideo;
+                std::filesystem::path resolvedStill;
+                bool isLivePhoto = false;
 
-            // Losslessly convert fragmented DASH MP4s (e.g. ftypdash / moof+mdat) into standard
-            // non-fragmented MP4s inside %LocalAppData%\Lucascape\media\ so Windows Media Foundation
-            // can extract frames and loop playback directly at 0ms boot.
-            std::filesystem::path effectiveVideo = resolvedVideo;
-            if (!resolvedVideo.empty()) {
-                const std::wstring vExt = velodesk::LowerFileExtension(resolvedVideo);
-                if ((vExt == L".mp4" || vExt == L".mov" || vExt == L".m4v") &&
-                    velodesk::IsFragmentedMp4(resolvedVideo.wstring())) {
-                    const std::filesystem::path defragPath = mediaDir / (id + L".mp4");
-                    std::wstring defragErr;
-                    if (!velodesk::DefragmentMp4Lossless(resolvedVideo.wstring(), defragPath.wstring(), &defragErr)) {
-                        if (payload->firstError.empty()) {
-                            payload->firstError = std::move(defragErr);
-                        }
-                        continue;
+                if (IsVideoExt(ext)) {
+                    resolvedVideo = absInput;
+                } else if (IsStillPhotoExt(ext)) {
+                    const std::filesystem::path pairedMov =
+                        IsLivePhotoStillExt(ext) ? FindPairedMovInSameDir(absInput) : std::filesystem::path{};
+                    if (!pairedMov.empty()) {
+                        resolvedVideo = std::filesystem::absolute(pairedMov, ec);
+                        resolvedStill = absInput;
+                        isLivePhoto = true;
+                    } else {
+                        resolvedVideo.clear();
+                        resolvedStill = absInput;
+                        isLivePhoto = false;
                     }
-                    effectiveVideo = defragPath;
+                } else {
+                    continue;
                 }
-            }
 
-            const std::filesystem::path thumbPath = libraryDir / (id + L".jpg");
-            std::wstring err;
-            if (!velodesk::ExtractWallpaperPreviewToJpeg(
-                    resolvedStill.wstring(), effectiveVideo.wstring(), thumbPath.wstring(), 320, 0.86f, &err)) {
-                if (payload->firstError.empty()) {
-                    payload->firstError = std::move(err);
+                const std::filesystem::path& idSource = !resolvedVideo.empty() ? resolvedVideo : resolvedStill;
+                const std::wstring id = velodesk::ConfigManager::MakeWallpaperId(idSource.wstring());
+                if (!batchResolvedIds.insert(id).second) {
+                    continue;
                 }
-                continue;
+
+                // Losslessly convert fragmented DASH MP4s (e.g. ftypdash / moof+mdat) into standard
+                // non-fragmented MP4s inside %LocalAppData%\KinoWall\media\ so Windows Media Foundation
+                // can extract frames and loop playback directly at 0ms boot.
+                std::filesystem::path effectiveVideo = resolvedVideo;
+                std::filesystem::path finalDefragVideo = resolvedVideo;
+                std::wstring stagedSourcePath;
+                if (!resolvedVideo.empty()) {
+                    const std::wstring vExt = velodesk::LowerFileExtension(resolvedVideo);
+                    if ((vExt == L".mp4" || vExt == L".mov" || vExt == L".m4v") &&
+                        velodesk::IsFragmentedMp4(resolvedVideo.wstring())) {
+                        const std::filesystem::path defragPath = mediaDir / (id + L".mp4");
+                        const bool alreadyExists = std::filesystem::exists(defragPath, ec);
+                        const std::filesystem::path writeTarget =
+                            alreadyExists ? (mediaDir / (id + L".staged.mp4")) : defragPath;
+                        std::wstring defragErr;
+                        if (!velodesk::DefragmentMp4Lossless(resolvedVideo.wstring(), writeTarget.wstring(), &defragErr)) {
+                            if (payload->firstError.empty()) {
+                                payload->firstError = std::move(defragErr);
+                            }
+                            continue;
+                        }
+                        effectiveVideo = writeTarget;
+                        finalDefragVideo = defragPath;
+                        if (alreadyExists) {
+                            stagedSourcePath = writeTarget.wstring();
+                        }
+                    }
+                }
+
+                const std::filesystem::path thumbPath = libraryDir / (id + L".jpg");
+                std::wstring err;
+                if (!velodesk::ExtractWallpaperPreviewToJpeg(
+                        resolvedStill.wstring(), effectiveVideo.wstring(), thumbPath.wstring(), 320, 0.86f, &err)) {
+                    if (!stagedSourcePath.empty()) {
+                        ::DeleteFileW(stagedSourcePath.c_str());
+                    }
+                    if (payload->firstError.empty()) {
+                        payload->firstError = std::move(err);
+                    }
+                    continue;
+                }
+
+                velodesk::WallpaperMediaMetadata meta;
+                static_cast<void>(velodesk::ProbeWallpaperMetadata(
+                    resolvedStill.wstring(), effectiveVideo.wstring(), meta));
+
+                velodesk::WallpaperItem item;
+                item.id = id;
+                item.name = (!resolvedVideo.empty() ? resolvedVideo : resolvedStill).stem().wstring();
+                item.videoPath = finalDefragVideo.wstring();
+                item.stillImagePath = resolvedStill.wstring();
+                item.thumbPath = thumbPath.wstring();
+                item.isLivePhoto = isLivePhoto;
+                item.width = meta.width;
+                item.height = meta.height;
+                item.fps = meta.fps;
+                item.fileSizeBytes = meta.fileSizeBytes;
+                payload->entries.push_back(ImportBatchEntry{std::move(item), std::move(stagedSourcePath)});
             }
-
-            velodesk::WallpaperMediaMetadata meta;
-            static_cast<void>(velodesk::ProbeWallpaperMetadata(
-                resolvedStill.wstring(), effectiveVideo.wstring(), meta));
-
-            velodesk::WallpaperItem item;
-            item.id = id;
-            item.name = (!resolvedVideo.empty() ? resolvedVideo : resolvedStill).stem().wstring();
-            item.videoPath = effectiveVideo.wstring();
-            item.stillImagePath = resolvedStill.wstring();
-            item.thumbPath = thumbPath.wstring();
-            item.isLivePhoto = isLivePhoto;
-            item.width = meta.width;
-            item.height = meta.height;
-            item.fps = meta.fps;
-            item.fileSizeBytes = meta.fileSizeBytes;
-            payload->addedItems.push_back(std::move(item));
+        } catch (const std::exception& ex) {
+            velodesk::LogNonFatalDiagnostic(L"IMPORT_THREAD", velodesk::Utf8ToWide(ex.what()).c_str());
+            if (payload->firstError.empty()) {
+                payload->firstError = velodesk::Utf8ToWide(ex.what());
+            }
+        } catch (...) {
+            velodesk::LogNonFatalDiagnostic(L"IMPORT_THREAD", L"Unexpected exception during wallpaper import");
+            if (payload->firstError.empty()) {
+                payload->firstError = L"Unexpected exception during wallpaper import.";
+            }
         }
 
         if (ctrlHwnd && ::IsWindow(ctrlHwnd)) {
             if (::PostMessageW(
                     ctrlHwnd,
-                    velodesk::WM_LUCASCAPE_IMPORT_RESULT,
+                    velodesk::WM_KINOWALL_IMPORT_RESULT,
                     0,
                     reinterpret_cast<LPARAM>(payload.get()))) {
                 payload.release();
@@ -950,7 +1017,7 @@ void ProcessDroppedOrPickedInputs(LucascapeApp& app, const std::vector<std::wstr
     }).detach();
 }
 
-void DeleteWallpaperFromLibrary(LucascapeApp& app, const std::wstring& id) {
+void DeleteWallpaperFromLibrary(KinoWallApp& app, const std::wstring& id) {
     auto it = std::find_if(app.config.library.begin(), app.config.library.end(), [&](const auto& item) {
         return item.id == id;
     });
@@ -1026,22 +1093,24 @@ void DeleteWallpaperFromLibrary(LucascapeApp& app, const std::wstring& id) {
     app.gui.Refresh();
 }
 
-void ToggleInstantBootService(LucascapeApp& app) {
+void ToggleInstantBootService(KinoWallApp& app) {
     if (app.serviceToggleBusy) {
         return;
     }
 
-    const bool currentlyInstalled = velodesk::IsLucascapeServiceInstalled();
+    const bool currentlyInstalled =
+        (velodesk::QueryKinoWallServiceState() == velodesk::ServiceRegistrationState::Healthy);
     std::wstring err;
 
     if (IsProcessElevated()) {
         const bool ok = currentlyInstalled
-            ? velodesk::UninstallLucascapeService(&err)
-            : velodesk::InstallLucascapeService(&err);
+            ? velodesk::UninstallKinoWallService(&err)
+            : velodesk::InstallKinoWallService(&err);
         if (!ok && !err.empty()) {
             app.gui.SetNotice(err);
         }
-        app.serviceInstalled = velodesk::IsLucascapeServiceInstalled();
+        app.serviceState = velodesk::QueryKinoWallServiceState();
+        app.serviceInstalled = (app.serviceState == velodesk::ServiceRegistrationState::Healthy);
         app.gui.Refresh();
         return;
     }
@@ -1062,19 +1131,24 @@ void ToggleInstantBootService(LucascapeApp& app) {
         HWND ctrlHwnd = app.controlHwnd;
         HANDLE hProc = sei.hProcess;
         std::thread([hProc, ctrlHwnd]() {
-            ::WaitForSingleObject(hProc, 15000);
-            ::CloseHandle(hProc);
-            if (ctrlHwnd && ::IsWindow(ctrlHwnd)) {
-                ::PostMessageW(ctrlHwnd, velodesk::WM_LUCASCAPE_SERVICE_TOGGLED, 0, 0);
+            try {
+                ::WaitForSingleObject(hProc, 15000);
+                ::CloseHandle(hProc);
+                if (ctrlHwnd && ::IsWindow(ctrlHwnd)) {
+                    ::PostMessageW(ctrlHwnd, velodesk::WM_KINOWALL_SERVICE_TOGGLED, 0, 0);
+                }
+            } catch (...) {
+                velodesk::LogNonFatalDiagnostic(L"SVC_TOGGLE_THREAD", L"Exception waiting for elevated service toggle");
             }
         }).detach();
     } else {
-        app.serviceInstalled = velodesk::IsLucascapeServiceInstalled();
+        app.serviceState = velodesk::QueryKinoWallServiceState();
+        app.serviceInstalled = (app.serviceState == velodesk::ServiceRegistrationState::Healthy);
         app.gui.Refresh();
     }
 }
 
-void StartLegacyMetadataBackfill(LucascapeApp& app) {
+void StartLegacyMetadataBackfill(KinoWallApp& app) {
     struct ProbeTarget {
         std::wstring id;
         std::wstring stillPath;
@@ -1092,26 +1166,32 @@ void StartLegacyMetadataBackfill(LucascapeApp& app) {
 
     HWND ctrlHwnd = app.controlHwnd;
     std::thread([pending = std::move(pending), ctrlHwnd]() {
-        auto payload = std::make_unique<MetadataBackfillResultPayload>();
-        for (const auto& p : pending) {
-            velodesk::WallpaperMediaMetadata meta;
-            if (velodesk::ProbeWallpaperMetadata(p.stillPath, p.videoPath, meta)) {
-                payload->entries.push_back({p.id, meta});
+        try {
+            auto payload = std::make_unique<MetadataBackfillResultPayload>();
+            for (const auto& p : pending) {
+                velodesk::WallpaperMediaMetadata meta;
+                if (velodesk::ProbeWallpaperMetadata(p.stillPath, p.videoPath, meta)) {
+                    payload->entries.push_back({p.id, meta});
+                }
             }
-        }
-        if (!payload->entries.empty() && ctrlHwnd && ::IsWindow(ctrlHwnd)) {
-            if (::PostMessageW(
-                    ctrlHwnd,
-                    velodesk::WM_LUCASCAPE_METADATA_RESULT,
-                    0,
-                    reinterpret_cast<LPARAM>(payload.get()))) {
-                payload.release();
+            if (!payload->entries.empty() && ctrlHwnd && ::IsWindow(ctrlHwnd)) {
+                if (::PostMessageW(
+                        ctrlHwnd,
+                        velodesk::WM_KINOWALL_METADATA_RESULT,
+                        0,
+                        reinterpret_cast<LPARAM>(payload.get()))) {
+                    payload.release();
+                }
             }
+        } catch (const std::exception& ex) {
+            velodesk::LogNonFatalDiagnostic(L"BACKFILL_THREAD", velodesk::Utf8ToWide(ex.what()).c_str());
+        } catch (...) {
+            velodesk::LogNonFatalDiagnostic(L"BACKFILL_THREAD", L"Unexpected exception in metadata backfill");
         }
     }).detach();
 }
 
-void RunHealthAndPowerChecks(LucascapeApp& app) {
+void RunHealthAndPowerChecks(KinoWallApp& app) {
     app.tray.EnsureCreated(false);
     if (app.bootSettlePending) {
         return;
@@ -1158,17 +1238,7 @@ void RunHealthAndPowerChecks(LucascapeApp& app) {
     }
 }
 
-LRESULT CALLBACK ControlWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
-    auto* app = reinterpret_cast<LucascapeApp*>(::GetWindowLongPtrW(hwnd, GWLP_USERDATA));
-    if (msg == WM_NCCREATE) {
-        const auto* cs = reinterpret_cast<const CREATESTRUCTW*>(lParam);
-        app = static_cast<LucascapeApp*>(cs->lpCreateParams);
-        ::SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(app));
-        return TRUE;
-    }
-    if (!app) {
-        return ::DefWindowProcW(hwnd, msg, wParam, lParam);
-    }
+LRESULT ControlWndProcImpl(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam, KinoWallApp* app) {
 
     if (msg == velodesk::TrayIcon::kCallbackMessage) {
         app->tray.HandleMessage(wParam, lParam);
@@ -1176,6 +1246,15 @@ LRESULT CALLBACK ControlWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
     }
     if (app->taskbarCreatedMsg != 0 && msg == app->taskbarCreatedMsg) {
         app->tray.EnsureCreated(/*forceReadd=*/true);
+        if (!app->bootSettlePending && !app->surfaces.empty() &&
+            app->desktopHook.TryAttachAllToDesktop(app->surfaces)) {
+            for (auto& slot : app->playerSlots) {
+                if (slot && slot->player) {
+                    slot->player->RedrawIfStatic();
+                }
+            }
+            UpdateEffectivePlayback(*app);
+        }
         return 0;
     }
 
@@ -1185,6 +1264,11 @@ LRESULT CALLBACK ControlWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 if (app->desktopHook.TryAttachAllToDesktop(app->surfaces)) {
                     ::KillTimer(hwnd, kAttachTimerId);
                     app->tray.EnsureCreated(false);
+                    for (auto& slot : app->playerSlots) {
+                        if (slot && slot->player) {
+                            slot->player->RedrawIfStatic();
+                        }
+                    }
                     UpdateEffectivePlayback(*app);
                     app->gui.Refresh();
                 } else if (++app->attachPollTicks == 40) {
@@ -1198,6 +1282,9 @@ LRESULT CALLBACK ControlWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 if (app->bootSettlePending) {
                     app->bootSettlePending = false;
                     RebuildPlaybackTopology(*app);
+                    if (app->config.cacheFormatVersion < velodesk::kCurrentCacheFormatVersion) {
+                        EnsureWallpaperCacheUpToDate(*app, /*allowLockSync=*/true);
+                    }
                     app->gui.Refresh();
                 }
             } else if (wParam == kBootPriorityTimerId) {
@@ -1241,11 +1328,11 @@ LRESULT CALLBACK ControlWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             }
             return TRUE;
 
-        case velodesk::WM_LUCASCAPE_SHOW_GUI:
+        case velodesk::WM_KINOWALL_SHOW_GUI:
             OpenControlGui(*app);
             return 1;
 
-        case velodesk::WM_LUCASCAPE_LOCKSYNC_RESULT: {
+        case velodesk::WM_KINOWALL_LOCKSYNC_RESULT: {
             std::unique_ptr<velodesk::LockSyncResultPayload> result(
                 reinterpret_cast<velodesk::LockSyncResultPayload*>(lParam));
             if (!result || !app->config.syncLockScreen) {
@@ -1281,29 +1368,116 @@ LRESULT CALLBACK ControlWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             return 0;
         }
 
-        case velodesk::WM_LUCASCAPE_IMPORT_RESULT: {
+        case velodesk::WM_KINOWALL_IMPORT_RESULT: {
             std::unique_ptr<ImportBatchResultPayload> result(
                 reinterpret_cast<ImportBatchResultPayload*>(lParam));
             if (!result) {
                 return 0;
             }
-            for (const auto& item : result->addedItems) {
-                app->missingWallpaperIds.erase(item.id);
-                auto it = std::find_if(app->config.library.begin(), app->config.library.end(), [&](const auto& existing) {
-                    return existing.id == item.id;
-                });
-                if (it != app->config.library.end()) {
-                    velodesk::WallpaperItem updated = item;
-                    updated.favorite = it->favorite;
-                    updated.dominantColorRgb = it->dominantColorRgb;
-                    *it = std::move(updated);
+            velodesk::WallpaperItem lastImportedItem;
+            bool hasLastImported = false;
+            size_t overwroteCount = 0;
+            std::wstring lastOverwroteName;
+
+            for (auto& entry : result->entries) {
+                velodesk::WallpaperItem item = std::move(entry.item);
+                const size_t matchIdx =
+                    velodesk::ConfigManager::FindMatchingLibraryItemIndex(app->config.library, item);
+
+                if (matchIdx < app->config.library.size()) {
+                    const velodesk::WallpaperItem oldItem = app->config.library[matchIdx];
+                    const std::wstring oldPrimary = oldItem.PrimarySourcePath();
+
+                    // Release any open decoder/player holding the old or target path before swapping files.
+                    ReleasePlayerSlotsForMedia(*app, oldPrimary);
+                    ReleasePlayerSlotsForMedia(*app, item.PrimarySourcePath());
+                    ReleasePlayerSlotsForMedia(*app, item.videoPath);
+
+                    if (!entry.stagedSourcePath.empty()) {
+                        if (!::MoveFileExW(
+                                entry.stagedSourcePath.c_str(),
+                                item.videoPath.c_str(),
+                                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+                            ::DeleteFileW(entry.stagedSourcePath.c_str());
+                            if (result->firstError.empty()) {
+                                result->firstError =
+                                    L"MoveFileExW failed: " + velodesk::FormatHResult(HRESULT_FROM_WIN32(::GetLastError()));
+                            }
+                            continue;
+                        }
+                    }
+
+                    std::error_code ec;
+                    if (!oldItem.thumbPath.empty() &&
+                        ::_wcsicmp(oldItem.thumbPath.c_str(), item.thumbPath.c_str()) != 0) {
+                        std::filesystem::remove(oldItem.thumbPath, ec);
+                    }
+                    if (!oldItem.videoPath.empty() &&
+                        velodesk::ConfigManager::IsPathInsideMediaDir(oldItem.videoPath) &&
+                        ::_wcsicmp(oldItem.videoPath.c_str(), item.videoPath.c_str()) != 0) {
+                        std::filesystem::remove(oldItem.videoPath, ec);
+                    }
+
+                    for (auto& binding : app->config.monitorBindings) {
+                        if (binding.wallpaperId == oldItem.id) {
+                            binding.wallpaperId = item.id;
+                            binding.videoPath = item.videoPath;
+                            binding.thumbPath = item.thumbPath;
+                        }
+                    }
+                    if (app->config.activeId == oldItem.id) {
+                        app->config.activeId = item.id;
+                        app->config.activeVideoPath = item.videoPath;
+                        app->config.activeThumbPath = item.thumbPath;
+                        app->config.syncedLockWallpaperId.clear();
+                    }
+
+                    app->missingWallpaperIds.erase(oldItem.id);
+                    app->missingWallpaperIds.erase(item.id);
+                    app->gui.InvalidateThumbnail(oldItem.id);
+                    app->gui.InvalidateThumbnail(item.id);
+
+                    item.favorite = oldItem.favorite;
+                    item.dominantColorRgb = 0;
+                    app->config.library[matchIdx] = item;
+                    ++overwroteCount;
+                    lastOverwroteName = item.name;
                 } else {
+                    if (!entry.stagedSourcePath.empty()) {
+                        ReleasePlayerSlotsForMedia(*app, item.videoPath);
+                        if (!::MoveFileExW(
+                                entry.stagedSourcePath.c_str(),
+                                item.videoPath.c_str(),
+                                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+                            ::DeleteFileW(entry.stagedSourcePath.c_str());
+                            continue;
+                        }
+                    }
+                    app->missingWallpaperIds.erase(item.id);
+                    app->gui.InvalidateThumbnail(item.id);
                     app->config.library.insert(app->config.library.begin(), item);
                 }
+
+                lastImportedItem = std::move(item);
+                hasLastImported = true;
             }
-            if (!result->addedItems.empty()) {
-                app->gui.ClearNotice();
-                ActivateWallpaperItem(*app, result->addedItems.back(), app->targetMonitorIndex);
+
+            if (hasLastImported) {
+                ActivateWallpaperItem(*app, lastImportedItem, app->targetMonitorIndex);
+                if (overwroteCount > 0) {
+                    const bool en = (app->config.language == velodesk::AppLanguage::English);
+                    if (overwroteCount == 1) {
+                        app->gui.SetNotice(
+                            (en ? L"Updated existing wallpaper: " : L"\u0110\u00e3 ghi \u0111\u00e8 h\u00ecnh n\u1ec1n c\u0169: ") +
+                            lastOverwroteName);
+                    } else {
+                        app->gui.SetNotice(
+                            en ? L"Updated existing wallpapers in library."
+                               : L"\u0110\u00e3 ghi \u0111\u00e8 c\u00e1c h\u00ecnh n\u1ec1n tr\u00f9ng trong th\u01b0 vi\u1ec7n.");
+                    }
+                } else {
+                    app->gui.ClearNotice();
+                }
             } else if (!result->firstError.empty()) {
                 const bool en = (app->config.language == velodesk::AppLanguage::English);
                 app->gui.SetNotice(
@@ -1314,7 +1488,7 @@ LRESULT CALLBACK ControlWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             return 0;
         }
 
-        case velodesk::WM_LUCASCAPE_METADATA_RESULT: {
+        case velodesk::WM_KINOWALL_METADATA_RESULT: {
             std::unique_ptr<MetadataBackfillResultPayload> result(
                 reinterpret_cast<MetadataBackfillResultPayload*>(lParam));
             if (!result) {
@@ -1340,9 +1514,10 @@ LRESULT CALLBACK ControlWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             return 0;
         }
 
-        case velodesk::WM_LUCASCAPE_SERVICE_TOGGLED:
+        case velodesk::WM_KINOWALL_SERVICE_TOGGLED:
             app->serviceToggleBusy = false;
-            app->serviceInstalled = velodesk::IsLucascapeServiceInstalled();
+            app->serviceState = velodesk::QueryKinoWallServiceState();
+            app->serviceInstalled = (app->serviceState == velodesk::ServiceRegistrationState::Healthy);
             app->gui.Refresh();
             return 0;
 
@@ -1357,24 +1532,24 @@ LRESULT CALLBACK ControlWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             while (::PeekMessageW(
                        &drainMsg,
                        hwnd,
-                       velodesk::WM_LUCASCAPE_LOCKSYNC_RESULT,
-                       velodesk::WM_LUCASCAPE_LOCKSYNC_RESULT,
+                       velodesk::WM_KINOWALL_LOCKSYNC_RESULT,
+                       velodesk::WM_KINOWALL_LOCKSYNC_RESULT,
                        PM_REMOVE)) {
                 delete reinterpret_cast<velodesk::LockSyncResultPayload*>(drainMsg.lParam);
             }
             while (::PeekMessageW(
                        &drainMsg,
                        hwnd,
-                       velodesk::WM_LUCASCAPE_IMPORT_RESULT,
-                       velodesk::WM_LUCASCAPE_IMPORT_RESULT,
+                       velodesk::WM_KINOWALL_IMPORT_RESULT,
+                       velodesk::WM_KINOWALL_IMPORT_RESULT,
                        PM_REMOVE)) {
                 delete reinterpret_cast<ImportBatchResultPayload*>(drainMsg.lParam);
             }
             while (::PeekMessageW(
                        &drainMsg,
                        hwnd,
-                       velodesk::WM_LUCASCAPE_METADATA_RESULT,
-                       velodesk::WM_LUCASCAPE_METADATA_RESULT,
+                       velodesk::WM_KINOWALL_METADATA_RESULT,
+                       velodesk::WM_KINOWALL_METADATA_RESULT,
                        PM_REMOVE)) {
                 delete reinterpret_cast<MetadataBackfillResultPayload*>(drainMsg.lParam);
             }
@@ -1396,39 +1571,80 @@ LRESULT CALLBACK ControlWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
     }
 }
 
+LRESULT CALLBACK ControlWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    auto* app = reinterpret_cast<KinoWallApp*>(::GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    if (msg == WM_NCCREATE) {
+        const auto* cs = reinterpret_cast<const CREATESTRUCTW*>(lParam);
+        app = static_cast<KinoWallApp*>(cs->lpCreateParams);
+        ::SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(app));
+        return TRUE;
+    }
+    if (!app) {
+        return ::DefWindowProcW(hwnd, msg, wParam, lParam);
+    }
+    try {
+        return ControlWndProcImpl(hwnd, msg, wParam, lParam, app);
+    } catch (const std::exception& ex) {
+        velodesk::LogNonFatalDiagnostic(L"CTRL_WNDPROC", velodesk::Utf8ToWide(ex.what()).c_str());
+    } catch (...) {
+        velodesk::LogNonFatalDiagnostic(L"CTRL_WNDPROC", L"Unhandled C++ exception inside ControlWndProc");
+    }
+    return ::DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
 }  // namespace
 
 int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*lpCmdLine*/, int /*nCmdShow*/) {
-    // 1. Unified single-binary entry dispatch.
+    // 1. Unified single-binary entry dispatch + crash guards.
     const LaunchMode mode = ParseLaunchMode();
     if (mode == LaunchMode::WindowsService) {
+        velodesk::InstallProcessCrashGuards({/*enableAutoRecovery=*/false, false, nullptr, {}});
         return velodesk::RunAsWindowsService();
     }
     if (mode == LaunchMode::InstallService) {
-        return velodesk::InstallLucascapeService() ? 0 : 1;
+        return velodesk::InstallKinoWallService() ? 0 : 1;
     }
     if (mode == LaunchMode::UninstallService) {
-        return velodesk::UninstallLucascapeService() ? 0 : 1;
+        return velodesk::UninstallKinoWallService() ? 0 : 1;
     }
 
     const bool isAutostart = (mode == LaunchMode::AutostartBackground);
+    const bool isRecovered = (mode == LaunchMode::Recovered);
+    velodesk::InstallProcessCrashGuards({
+        /*enableAutoRecovery=*/!isRecovered,
+        /*alreadyRecovered=*/isRecovered,
+        nullptr,
+        {}});
 
     // Keep background autostart gently below normal priority for the first 10s so Explorer/boot stay responsive.
     ::SetPriorityClass(::GetCurrentProcess(), isAutostart ? BELOW_NORMAL_PRIORITY_CLASS : NORMAL_PRIORITY_CLASS);
     EnablePerMonitorDpiAwareness();
 
-    // 2. Global single-instance guard.
-    HANDLE instanceMutex = ::CreateMutexW(nullptr, FALSE, velodesk::kSingleInstanceMutex);
+    // 2. Global single-instance guard (briefly wait if restarting right after a crash).
+    HANDLE instanceMutex = nullptr;
+    for (int attempt = 0; attempt < (isRecovered ? 15 : 1); ++attempt) {
+        instanceMutex = ::CreateMutexW(nullptr, FALSE, velodesk::kSingleInstanceMutex);
+        if (!instanceMutex || ::GetLastError() != ERROR_ALREADY_EXISTS) {
+            break;
+        }
+        if (!isRecovered) {
+            break;
+        }
+        ::CloseHandle(instanceMutex);
+        instanceMutex = nullptr;
+        ::Sleep(100);
+    }
     if (instanceMutex && ::GetLastError() == ERROR_ALREADY_EXISTS) {
-        if (!isAutostart) {
+        if (!isAutostart && !isRecovered) {
             if (HWND existingCtrl = ::FindWindowW(velodesk::kControlWindowClass, nullptr)) {
                 ::AllowSetForegroundWindow(ASFW_ANY);
-                ::PostMessageW(existingCtrl, velodesk::WM_LUCASCAPE_SHOW_GUI, 0, 0);
+                ::PostMessageW(existingCtrl, velodesk::WM_KINOWALL_SHOW_GUI, 0, 0);
             }
         }
         ::CloseHandle(instanceMutex);
         return 0;
     }
+    velodesk::SetCrashGuardInstanceMutex(instanceMutex);
 
     velodesk::ComInitializer comInit(COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
     if (!comInit || FAILED(::MFStartup(MF_VERSION, MFSTARTUP_LITE))) {
@@ -1436,11 +1652,15 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*lp
         return 1;
     }
 
-    LucascapeApp app;
+    KinoWallApp app;
     app.hInstance = hInstance;
     velodesk::ConfigManager::Load(app.config);
+    app.config.muted = true;
+    app.config.userPaused = false;
+    velodesk::SetCrashGuardActiveContext(app.config.activeId.c_str());
     app.targetMonitorIndex = (app.config.multiMonitorMode == velodesk::MultiMonitorMode::PerMonitor) ? 0 : -1;
-    app.serviceInstalled = velodesk::IsLucascapeServiceInstalled();
+    app.serviceState = velodesk::QueryKinoWallServiceState();
+    app.serviceInstalled = (app.serviceState == velodesk::ServiceRegistrationState::Healthy);
 
     WNDCLASSEXW ctrlWc{};
     ctrlWc.cbSize = sizeof(ctrlWc);
@@ -1452,7 +1672,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*lp
     app.controlHwnd = ::CreateWindowExW(
         WS_EX_TOOLWINDOW,
         velodesk::kControlWindowClass,
-        L"LucascapeControl",
+        L"KinoWallControl",
         WS_OVERLAPPED,
         0, 0, 0, 0,
         nullptr,
@@ -1470,7 +1690,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*lp
     if (app.taskbarCreatedMsg != 0) {
         ::ChangeWindowMessageFilterEx(app.controlHwnd, app.taskbarCreatedMsg, MSGFLT_ALLOW, nullptr);
     }
-    ::ChangeWindowMessageFilterEx(app.controlHwnd, velodesk::WM_LUCASCAPE_SHOW_GUI, MSGFLT_ALLOW, nullptr);
+    ::ChangeWindowMessageFilterEx(app.controlHwnd, velodesk::WM_KINOWALL_SHOW_GUI, MSGFLT_ALLOW, nullptr);
     ::WTSRegisterSessionNotification(app.controlHwnd, NOTIFY_FOR_THIS_SESSION);
 
     // 3. On interactive start, attach immediately; on boot autostart, let cached_first_frame.jpg
@@ -1487,21 +1707,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*lp
 
     velodesk::TrayCallbacks trayCbs;
     trayCbs.onOpenGui = [&app]() { OpenControlGui(app); };
-    trayCbs.onTogglePause = [&app]() {
-        app.config.userPaused = !app.config.userPaused;
-        velodesk::ConfigManager::Save(app.config);
-        UpdateEffectivePlayback(app);
-        app.gui.Refresh();
-    };
-    trayCbs.onToggleMute = [&app]() {
-        app.config.muted = !app.config.muted;
-        velodesk::ConfigManager::Save(app.config);
-        ApplySlotAudioStates(app);
-        app.gui.Refresh();
-    };
     trayCbs.onExitApp = [&app]() { ::DestroyWindow(app.controlHwnd); };
-    trayCbs.queryPaused = [&app]() { return app.config.userPaused; };
-    trayCbs.queryMuted = [&app]() { return app.config.muted; };
     trayCbs.queryEnglish = [&app]() { return app.config.language == velodesk::AppLanguage::English; };
     app.tray.Create(app.controlHwnd, hInstance, std::move(trayCbs));
 
@@ -1517,16 +1723,6 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*lp
         }
     };
     guiCbs.onDeleteWallpaper = [&app](const std::wstring& id) { DeleteWallpaperFromLibrary(app, id); };
-    guiCbs.onToggleFavorite = [&app](const std::wstring& id) {
-        auto it = std::find_if(app.config.library.begin(), app.config.library.end(), [&](const auto& item) {
-            return item.id == id;
-        });
-        if (it != app.config.library.end()) {
-            it->favorite = !it->favorite;
-            velodesk::ConfigManager::Save(app.config);
-            app.gui.Refresh();
-        }
-    };
     guiCbs.onSelectTargetMonitor = [&app](int monitorIndex) {
         if (monitorIndex < 0 || app.monitors.size() <= 1) {
             app.targetMonitorIndex = -1;
@@ -1535,18 +1731,6 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*lp
         } else {
             return;
         }
-        app.gui.Refresh();
-    };
-    guiCbs.onToggleUserPaused = [&app]() {
-        app.config.userPaused = !app.config.userPaused;
-        velodesk::ConfigManager::Save(app.config);
-        UpdateEffectivePlayback(app);
-        app.gui.Refresh();
-    };
-    guiCbs.onToggleMuted = [&app]() {
-        app.config.muted = !app.config.muted;
-        velodesk::ConfigManager::Save(app.config);
-        ApplySlotAudioStates(app);
         app.gui.Refresh();
     };
     guiCbs.onToggleFillModeCrop = [&app]() {
@@ -1604,17 +1788,18 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*lp
             app.gui.ClearNotice();
             return;
         }
+        const bool en = (app.config.language == velodesk::AppLanguage::English);
         if (app.activeFileMissing) {
-            app.gui.SetNotice(L"Kh\u00f4ng t\u00ecm th\u1ea5y file video \u0111\u1ec3 \u0111\u1ed3ng b\u1ed9 m\u00e0n h\u00ecnh kh\u00f3a.");
+            app.gui.SetNotice(en
+                ? L"Active wallpaper file missing for lock screen sync."
+                : L"Kh\u00f4ng t\u00ecm th\u1ea5y t\u1ec7p \u1ea3nh/video \u0111\u1ec3 \u0111\u1ed3ng b\u1ed9 m\u00e0n h\u00ecnh kh\u00f3a.");
             return;
         }
         if (HasActiveSource(app)) {
-            app.gui.SetNotice(L"\u0110ang \u0111\u1ed3ng b\u1ed9 khung h\u00ecnh \u0111\u1ea7u l\u00ean m\u00e0n h\u00ecnh kh\u00f3a...");
-            ScheduleLockScreenSync(
-                app,
-                /*onlyIfNeeded=*/false,
-                /*allowRegenerateCache=*/true,
-                /*userInitiated=*/true);
+            app.gui.SetNotice(en
+                ? L"Syncing wallpaper preview to Windows Lock Screen..."
+                : L"\u0110ang \u0111\u1ed3ng b\u1ed9 khung h\u00ecnh l\u00ean m\u00e0n h\u00ecnh kh\u00f3a...");
+            EnsureWallpaperCacheUpToDate(app, /*allowLockSync=*/true, /*forceRefresh=*/true, /*userInitiated=*/true);
         }
     };
     guiCbs.onGuiHidden = [&app]() {
@@ -1633,7 +1818,6 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*lp
         st.activeFileMissing = app.activeFileMissing;
         st.mediaReady = AnySlotReady(app);
         st.mediaError = AnySlotError(app);
-        st.userPaused = app.config.userPaused;
         st.fullscreenPaused = app.fullscreenPaused;
         st.batteryPaused = app.batteryPaused;
         st.sessionLocked = app.sessionLocked;
@@ -1643,6 +1827,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*lp
         st.pauseOnBattery = app.config.pauseOnBattery;
         st.syncLockScreen = app.config.syncLockScreen;
         st.serviceInstalled = app.serviceInstalled;
+        st.serviceState = app.serviceState;
         st.targetMonitorIndex =
             app.monitors.size() <= 1
                 ? -1
@@ -1669,15 +1854,29 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*lp
     StartLegacyMetadataBackfill(app);
     if (!isAutostart) {
         OpenControlGui(app);
+        if (isRecovered) {
+            const bool en = (app.config.language == velodesk::AppLanguage::English);
+            app.gui.SetNotice(en
+                ? L"KinoWall recovered automatically after an unexpected error (see crash.log)."
+                : L"KinoWall v\u1eeba t\u1ef1 \u0111\u1ed9ng ph\u1ee5c h\u1ed3i sau s\u1ef1 c\u1ed1 (chi ti\u1ebft t\u1ea1i crash.log).");
+        }
     }
 
     ::SetTimer(app.controlHwnd, kHealthTimerId, kHealthIntervalMs, nullptr);
 
     MSG msg{};
     while (::GetMessageW(&msg, nullptr, 0, 0) > 0) {
-        ::TranslateMessage(&msg);
-        ::DispatchMessageW(&msg);
+        try {
+            ::TranslateMessage(&msg);
+            ::DispatchMessageW(&msg);
+        } catch (const std::exception& ex) {
+            velodesk::LogNonFatalDiagnostic(L"MSG_LOOP", velodesk::Utf8ToWide(ex.what()).c_str());
+        } catch (...) {
+            velodesk::LogNonFatalDiagnostic(L"MSG_LOOP", L"Unhandled C++ exception in main message loop");
+        }
     }
+
+    velodesk::SetCrashGuardInstanceMutex(nullptr);
 
     ::MFShutdown();
     if (instanceMutex) {

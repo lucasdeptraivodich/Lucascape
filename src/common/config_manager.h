@@ -52,7 +52,7 @@ struct MonitorWallpaperBinding {
     std::wstring thumbPath;
 };
 
-inline constexpr int kCurrentCacheFormatVersion = 2;
+inline constexpr int kCurrentCacheFormatVersion = 3;
 
 struct AppConfig {
     std::wstring activeId;
@@ -92,6 +92,15 @@ public:
      * @brief Generates a stable unique identifier for a resolved video file path.
      */
     [[nodiscard]] static std::wstring MakeWallpaperId(const std::wstring& videoPath);
+
+    /**
+     * @brief Finds the index of an existing library entry matching incoming (by id, path, or
+     *        same media kind + filename+extension) so re-adding overwrites cleanly instead of duplicating.
+     *        Returns library.size() when no match is found.
+     */
+    [[nodiscard]] static size_t FindMatchingLibraryItemIndex(
+        const std::vector<WallpaperItem>& library,
+        const WallpaperItem& incoming);
 
     [[nodiscard]] static std::string Serialize(const AppConfig& config);
     [[nodiscard]] static bool Deserialize(

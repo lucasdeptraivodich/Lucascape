@@ -20,22 +20,23 @@ namespace velodesk {
 using Microsoft::WRL::ComPtr;
 
 // Global identifiers & IPC messages
-inline constexpr wchar_t kSingleInstanceMutex[] = L"Global\\LucascapeSingleInstance";
-inline constexpr wchar_t kControlWindowClass[] = L"Lucascape_ControlHiddenWindow";
-inline constexpr wchar_t kGuiWindowClass[] = L"Lucascape_Direct2DGuiWindow";
-inline constexpr wchar_t kRenderWindowClass[] = L"Lucascape_WallpaperRenderWindow";
-inline constexpr wchar_t kServiceName[] = L"LucascapeSvc";
+inline constexpr wchar_t kSingleInstanceMutex[] = L"Global\\KinoWallSingleInstance";
+inline constexpr wchar_t kControlWindowClass[] = L"KinoWall_ControlHiddenWindow";
+inline constexpr wchar_t kGuiWindowClass[] = L"KinoWall_Direct2DGuiWindow";
+inline constexpr wchar_t kRenderWindowClass[] = L"KinoWall_WallpaperRenderWindow";
+inline constexpr wchar_t kServiceName[] = L"KinoWallSvc";
+inline constexpr wchar_t kLegacyLucascapeServiceName[] = L"LucascapeSvc";
 inline constexpr wchar_t kLegacyLucasWallpaperServiceName[] = L"LucasWallpaperSvc";
 inline constexpr wchar_t kLegacyVeloDeskServiceName[] = L"VeloDeskSvc";
 inline constexpr wchar_t kLegacyZeroFrameServiceName[] = L"ZeroFrameSvc";
-inline constexpr wchar_t kServiceDisplayName[] = L"Lucascape Instant Wallpaper Service";
-inline constexpr wchar_t kAppExeName[] = L"Lucascape.exe";
+inline constexpr wchar_t kServiceDisplayName[] = L"KinoWall Instant Wallpaper Service";
+inline constexpr wchar_t kAppExeName[] = L"KinoWall.exe";
 
-inline constexpr UINT WM_LUCASCAPE_SHOW_GUI = WM_APP + 10;
-inline constexpr UINT WM_LUCASCAPE_LOCKSYNC_RESULT = WM_APP + 11;
-inline constexpr UINT WM_LUCASCAPE_IMPORT_RESULT = WM_APP + 12;
-inline constexpr UINT WM_LUCASCAPE_SERVICE_TOGGLED = WM_APP + 13;
-inline constexpr UINT WM_LUCASCAPE_METADATA_RESULT = WM_APP + 14;
+inline constexpr UINT WM_KINOWALL_SHOW_GUI = WM_APP + 10;
+inline constexpr UINT WM_KINOWALL_LOCKSYNC_RESULT = WM_APP + 11;
+inline constexpr UINT WM_KINOWALL_IMPORT_RESULT = WM_APP + 12;
+inline constexpr UINT WM_KINOWALL_SERVICE_TOGGLED = WM_APP + 13;
+inline constexpr UINT WM_KINOWALL_METADATA_RESULT = WM_APP + 14;
 
 /**
  * @brief RAII guard for COM apartment initialization.

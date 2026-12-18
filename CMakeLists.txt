@@ -1,27 +1,27 @@
 cmake_minimum_required(VERSION 3.20)
 
-project(Lucascape
+project(KinoWall
     VERSION 2.1.0
     DESCRIPTION "Zero-latency Windows 10/11 single-binary live wallpaper engine, service, and Direct2D GUI"
     LANGUAGES CXX RC
 )
 
 if(NOT WIN32)
-    message(FATAL_ERROR "Lucascape targets Windows 10/11 exclusively.")
+    message(FATAL_ERROR "KinoWall targets Windows 10/11 exclusively.")
 endif()
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
-# Static MSVC CRT linking (/MT in Release, /MTd in Debug) so dist/Lucascape.exe runs standalone with zero external DLLs
+# Static MSVC CRT linking (/MT in Release, /MTd in Debug) so dist/KinoWall.exe runs standalone with zero external DLLs
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 
-# Output Release executable directly to dist/Lucascape.exe
+# Output Release executable directly to dist/KinoWall.exe
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/bin")
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY_RELEASE "${CMAKE_CURRENT_SOURCE_DIR}/dist")
 
-set(LUCASCAPE_COMPILE_DEFS
+set(KINOWALL_COMPILE_DEFS
     UNICODE
     _UNICODE
     NOMINMAX
@@ -32,13 +32,15 @@ set(LUCASCAPE_COMPILE_DEFS
 )
 
 # ------------------------------------------------------------------------------
-# Lucascape.exe - Unified Single-Binary (Service + Pre-Warming Engine + Direct2D GUI)
+# KinoWall.exe - Unified Single-Binary (Service + Pre-Warming Engine + Direct2D GUI)
 # ------------------------------------------------------------------------------
-add_executable(Lucascape WIN32
+add_executable(KinoWall WIN32
     src/main.cpp
     src/app.rc
     src/resource.h
     src/common/win_helpers.h
+    src/common/crash_guard.h
+    src/common/crash_guard.cpp
     src/common/config_manager.h
     src/common/config_manager.cpp
     src/service/service_main.h
@@ -59,13 +61,13 @@ add_executable(Lucascape WIN32
     src/ui/tray_icon.cpp
 )
 
-target_include_directories(Lucascape PRIVATE
+target_include_directories(KinoWall PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/src"
 )
 
-target_compile_definitions(Lucascape PRIVATE ${LUCASCAPE_COMPILE_DEFS})
+target_compile_definitions(KinoWall PRIVATE ${KINOWALL_COMPILE_DEFS})
 
-target_link_libraries(Lucascape PRIVATE
+set(KINOWALL_LINK_LIBS
     d3d11.lib
     dxgi.lib
     d2d1.lib
@@ -88,15 +90,38 @@ target_link_libraries(Lucascape PRIVATE
     windowsapp.lib
 )
 
+target_link_libraries(KinoWall PRIVATE ${KINOWALL_LINK_LIBS})
+
 if(MSVC)
-    target_compile_options(Lucascape PRIVATE
+    target_compile_options(KinoWall PRIVATE
         /W4
         /permissive-
         /Zc:__cplusplus
         /utf-8
         $<$<CONFIG:Release>:/O2 /Oi /GL /Gy>
     )
-    target_link_options(Lucascape PRIVATE
+    target_link_options(KinoWall PRIVATE
         $<$<CONFIG:Release>:/LTCG /OPT:REF /OPT:ICF>
     )
 endif()
+
+enable_testing()
+
+add_executable(KinoWallTests
+    tests/kinowall_tests.cpp
+    src/common/crash_guard.cpp
+    src/common/config_manager.cpp
+    src/service/service_main.cpp
+    src/engine/frame_extractor.cpp
+    src/engine/media_engine.cpp
+)
+target_include_directories(KinoWallTests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+target_compile_definitions(KinoWallTests PRIVATE ${KINOWALL_COMPILE_DEFS})
+target_link_libraries(KinoWallTests PRIVATE ${KINOWALL_LINK_LIBS})
+if(MSVC)
+    target_compile_options(KinoWallTests PRIVATE /W4 /permissive- /Zc:__cplusplus /utf-8)
+endif()
+set_target_properties(KinoWallTests PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY_RELEASE "${CMAKE_CURRENT_BINARY_DIR}/bin/Release"
+)
+add_test(NAME KinoWallTests COMMAND KinoWallTests)

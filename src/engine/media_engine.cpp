@@ -1,4 +1,5 @@
 #include "engine/media_engine.h"
+#include "common/crash_guard.h"
 #include "common/win_helpers.h"
 #include "engine/blit_shaders.h"
 #include "engine/frame_extractor.h"
@@ -6,7 +7,6 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
-#include <cwctype>
 
 namespace velodesk {
 namespace {
@@ -23,51 +23,22 @@ struct alignas(16) BlitParamsCB {
 }
 
 constexpr uint32_t kMaxRenderFps = 60;
+constexpr LONGLONG kMinFrameInterval100Ns = 10000000LL / kMaxRenderFps;
+constexpr LONGLONG kDefaultFrameInterval100Ns = 10000000LL / 30;
+
+[[nodiscard]] LONG QueryTypeStride(IMFMediaType* type, UINT32 width, const GUID& subtype) noexcept {
+    UINT32 rawStride = 0;
+    if (SUCCEEDED(type->GetUINT32(MF_MT_DEFAULT_STRIDE, &rawStride)) && rawStride != 0) {
+        return static_cast<LONG>(rawStride);
+    }
+    LONG computed = 0;
+    if (SUCCEEDED(::MFGetStrideForBitmapInfoHeader(subtype.Data1, width, &computed)) && computed != 0) {
+        return computed;
+    }
+    return static_cast<LONG>(width * 4);
+}
 
 }  // namespace
-
-class MediaEngineNotifyImpl final : public IMFMediaEngineNotify {
-public:
-    explicit MediaEngineNotifyImpl(MediaEnginePlayer* owner) noexcept : owner_(owner) {}
-
-    void Detach() noexcept { owner_.store(nullptr, std::memory_order_release); }
-
-    STDMETHODIMP QueryInterface(REFIID riid, void** ppv) override {
-        if (!ppv) return E_POINTER;
-        if (riid == __uuidof(IUnknown) || riid == __uuidof(IMFMediaEngineNotify)) {
-            *ppv = static_cast<IMFMediaEngineNotify*>(this);
-            AddRef();
-            return S_OK;
-        }
-        *ppv = nullptr;
-        return E_NOINTERFACE;
-    }
-
-    STDMETHODIMP_(ULONG) AddRef() override {
-        return refCount_.fetch_add(1, std::memory_order_relaxed) + 1;
-    }
-
-    STDMETHODIMP_(ULONG) Release() override {
-        const ULONG count = refCount_.fetch_sub(1, std::memory_order_acq_rel) - 1;
-        if (count == 0) {
-            delete this;
-        }
-        return count;
-    }
-
-    STDMETHODIMP EventNotify(DWORD event, DWORD_PTR /*param1*/, DWORD /*param2*/) override {
-        if (auto* owner = owner_.load(std::memory_order_acquire)) {
-            owner->OnMediaEngineEvent(event);
-        }
-        return S_OK;
-    }
-
-private:
-    ~MediaEngineNotifyImpl() = default;
-
-    std::atomic<ULONG> refCount_{1};
-    std::atomic<MediaEnginePlayer*> owner_{nullptr};
-};
 
 MediaEnginePlayer::MediaEnginePlayer() = default;
 
@@ -103,11 +74,6 @@ bool MediaEnginePlayer::Initialize(std::wstring* outError) {
         return false;
     }
 
-    if (!CreateMediaEngine(outError)) {
-        Shutdown();
-        return false;
-    }
-
     stopRequested_.store(false, std::memory_order_release);
     renderThread_ = std::jthread([this]() { RenderThreadMain(); });
     return true;
@@ -123,17 +89,9 @@ void MediaEnginePlayer::Shutdown() {
         renderThread_.join();
     }
 
-    if (notifyCallback_) {
-        static_cast<MediaEngineNotifyImpl*>(notifyCallback_.Get())->Detach();
-    }
-
     {
         std::lock_guard lock(engineMutex_);
-        if (mediaEngine_) {
-            mediaEngine_->Shutdown();
-            mediaEngine_.Reset();
-        }
-        notifyCallback_.Reset();
+        sourceReader_.Reset();
         dxgiDeviceManager_.Reset();
 
         ReleaseD3dDeviceResourcesLocked(/*clearOutputs=*/true);
@@ -147,12 +105,18 @@ void MediaEnginePlayer::Shutdown() {
 
     videoWidth_ = 0;
     videoHeight_ = 0;
+    rawFrameWidth_ = 0;
+    rawFrameHeight_ = 0;
+    apertureX_ = 0;
+    apertureY_ = 0;
+    cpuFrameStride_ = 0;
     sharedTexWidth_ = 0;
     sharedTexHeight_ = 0;
+    sharedTexFormat_ = DXGI_FORMAT_B8G8R8A8_UNORM;
+    frameInterval100Ns_ = kDefaultFrameInterval100Ns;
     staticImageMode_.store(false, std::memory_order_release);
     mediaReady_.store(false, std::memory_order_release);
     mediaError_.store(false, std::memory_order_release);
-    prewarmFramePending_.store(false, std::memory_order_release);
     deviceLost_.store(false, std::memory_order_release);
 }
 
@@ -341,49 +305,159 @@ bool MediaEnginePlayer::CreateTargetSwapChainLocked(OutputTarget& target) {
     return true;
 }
 
-void MediaEnginePlayer::ComputeDesiredSharedTextureSizeLocked(UINT& outW, UINT& outH) const noexcept {
-    outW = videoWidth_;
-    outH = videoHeight_;
-    if (videoWidth_ == 0 || videoHeight_ == 0) {
+void MediaEnginePlayer::RefreshReaderMediaTypeLocked(bool readNativeAperture) {
+    if (!sourceReader_) {
         return;
     }
+    const DWORD kVideoStream = static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM);
 
-    UINT boundW = 1920;
-    UINT boundH = 1080;
-    if (!outputs_.empty()) {
-        boundW = 0;
-        boundH = 0;
-        for (const auto& t : outputs_) {
-            boundW = std::max(boundW, t.width);
-            boundH = std::max(boundH, t.height);
+    if (readNativeAperture) {
+        ComPtr<IMFMediaType> nativeType;
+        if (SUCCEEDED(sourceReader_->GetNativeMediaType(kVideoStream, 0, &nativeType)) && nativeType) {
+            UINT32 fpsNum = 0;
+            UINT32 fpsDen = 0;
+            if (SUCCEEDED(::MFGetAttributeRatio(nativeType.Get(), MF_MT_FRAME_RATE, &fpsNum, &fpsDen)) &&
+                fpsNum > 0 && fpsDen > 0) {
+                const LONGLONG interval = (10000000LL * static_cast<LONGLONG>(fpsDen)) / static_cast<LONGLONG>(fpsNum);
+                frameInterval100Ns_ = std::max(kMinFrameInterval100Ns, interval);
+            }
+            MFVideoArea area{};
+            if (SUCCEEDED(nativeType->GetBlob(
+                    MF_MT_MINIMUM_DISPLAY_APERTURE,
+                    reinterpret_cast<UINT8*>(&area),
+                    sizeof(area),
+                    nullptr)) &&
+                area.Area.cx > 0 && area.Area.cy > 0) {
+                apertureX_ = area.OffsetX.value > 0 ? static_cast<UINT>(area.OffsetX.value) : 0u;
+                apertureY_ = area.OffsetY.value > 0 ? static_cast<UINT>(area.OffsetY.value) : 0u;
+                videoWidth_ = static_cast<UINT>(area.Area.cx);
+                videoHeight_ = static_cast<UINT>(area.Area.cy);
+            }
         }
-        if (boundW == 0) boundW = 1920;
-        if (boundH == 0) boundH = 1080;
     }
 
-    const double sx = static_cast<double>(boundW) / static_cast<double>(videoWidth_);
-    const double sy = static_cast<double>(boundH) / static_cast<double>(videoHeight_);
-    const double scale = std::min(1.0, fillModeCrop_.load(std::memory_order_acquire) ? std::max(sx, sy) : std::min(sx, sy));
-    if (scale >= 0.999) {
-        return;
+    ComPtr<IMFMediaType> curType;
+    if (SUCCEEDED(sourceReader_->GetCurrentMediaType(kVideoStream, &curType)) && curType) {
+        UINT32 cw = 0;
+        UINT32 ch = 0;
+        if (SUCCEEDED(::MFGetAttributeSize(curType.Get(), MF_MT_FRAME_SIZE, &cw, &ch)) && cw > 0 && ch > 0) {
+            rawFrameWidth_ = cw;
+            rawFrameHeight_ = ch;
+            GUID subtype = MFVideoFormat_ARGB32;
+            if (SUCCEEDED(curType->GetGUID(MF_MT_SUBTYPE, &subtype))) {
+                sharedTexFormat_ = (subtype == MFVideoFormat_RGB32)
+                    ? DXGI_FORMAT_B8G8R8X8_UNORM
+                    : DXGI_FORMAT_B8G8R8A8_UNORM;
+            }
+            cpuFrameStride_ = QueryTypeStride(curType.Get(), cw, subtype);
+            MFVideoArea area{};
+            if (SUCCEEDED(curType->GetBlob(
+                    MF_MT_MINIMUM_DISPLAY_APERTURE,
+                    reinterpret_cast<UINT8*>(&area),
+                    sizeof(area),
+                    nullptr)) &&
+                area.Area.cx > 0 && area.Area.cy > 0) {
+                apertureX_ = area.OffsetX.value > 0 ? static_cast<UINT>(area.OffsetX.value) : 0u;
+                apertureY_ = area.OffsetY.value > 0 ? static_cast<UINT>(area.OffsetY.value) : 0u;
+                videoWidth_ = static_cast<UINT>(area.Area.cx);
+                videoHeight_ = static_cast<UINT>(area.Area.cy);
+            } else if (videoWidth_ == 0 || videoHeight_ == 0) {
+                videoWidth_ = cw;
+                videoHeight_ = ch;
+            }
+        }
     }
-
-    const UINT scaledW = std::max(2u, (static_cast<UINT>(std::round(static_cast<double>(videoWidth_) * scale))) & ~1u);
-    const UINT scaledH = std::max(2u, (static_cast<UINT>(std::round(static_cast<double>(videoHeight_) * scale))) & ~1u);
-    outW = std::min(videoWidth_, scaledW);
-    outH = std::min(videoHeight_, scaledH);
 }
 
-bool MediaEnginePlayer::EnsureSharedFrameTextureLocked() {
-    if (!d3dDevice_ || videoWidth_ == 0 || videoHeight_ == 0) {
+bool MediaEnginePlayer::OpenSourceReaderLocked(const std::wstring& videoPath, std::wstring* outError) {
+    sourceReader_.Reset();
+    videoWidth_ = 0;
+    videoHeight_ = 0;
+    rawFrameWidth_ = 0;
+    rawFrameHeight_ = 0;
+    apertureX_ = 0;
+    apertureY_ = 0;
+    cpuFrameStride_ = 0;
+    frameInterval100Ns_ = kDefaultFrameInterval100Ns;
+
+    const DWORD kVideoStream = static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM);
+    HRESULT lastHr = E_FAIL;
+
+    for (const bool tryD3d : {true, false}) {
+        if (tryD3d && !dxgiDeviceManager_) {
+            continue;
+        }
+        ComPtr<IMFAttributes> attrs;
+        HRESULT hr = ::MFCreateAttributes(&attrs, 3);
+        if (FAILED(hr)) {
+            lastHr = hr;
+            continue;
+        }
+        if (tryD3d) {
+            attrs->SetUnknown(MF_SOURCE_READER_D3D_MANAGER, dxgiDeviceManager_.Get());
+        }
+        attrs->SetUINT32(MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, TRUE);
+        attrs->SetUINT32(MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, TRUE);
+
+        ComPtr<IMFSourceReader> reader;
+        DWORD openSeh = 0;
+        if (!RunWithSehGuard([&]() noexcept {
+                hr = ::MFCreateSourceReaderFromURL(videoPath.c_str(), attrs.Get(), reader.GetAddressOf());
+            }, &openSeh)) {
+            LogNonFatalDiagnostic(L"MF_PLAYER_OPEN", L"Decoder SEH fault in OpenSourceReaderLocked");
+            lastHr = E_FAIL;
+            continue;
+        }
+        if (FAILED(hr) || !reader) {
+            lastHr = hr;
+            continue;
+        }
+
+        // Disable all streams first so audio decoders and WASAPI sessions are never opened.
+        reader->SetStreamSelection(static_cast<DWORD>(MF_SOURCE_READER_ALL_STREAMS), FALSE);
+        hr = reader->SetStreamSelection(kVideoStream, TRUE);
+        if (FAILED(hr)) {
+            lastHr = hr;
+            continue;
+        }
+
+        const GUID kSubtypes[] = {MFVideoFormat_ARGB32, MFVideoFormat_RGB32};
+        HRESULT typeHr = E_FAIL;
+        for (const GUID& subtype : kSubtypes) {
+            ComPtr<IMFMediaType> outType;
+            if (FAILED(::MFCreateMediaType(&outType))) {
+                continue;
+            }
+            outType->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
+            outType->SetGUID(MF_MT_SUBTYPE, subtype);
+            typeHr = reader->SetCurrentMediaType(kVideoStream, nullptr, outType.Get());
+            if (SUCCEEDED(typeHr)) {
+                break;
+            }
+        }
+        if (FAILED(typeHr)) {
+            lastHr = typeHr;
+            continue;
+        }
+
+        sourceReader_ = std::move(reader);
+        RefreshReaderMediaTypeLocked(/*readNativeAperture=*/true);
+        return true;
+    }
+
+    if (outError) {
+        *outError = L"Failed to open video stream: " + FormatHResult(lastHr);
+    }
+    return false;
+}
+
+bool MediaEnginePlayer::EnsureVideoSharedTextureLocked(UINT width, UINT height, DXGI_FORMAT format) {
+    if (!d3dDevice_ || width == 0 || height == 0) {
         return false;
     }
 
-    UINT desiredW = videoWidth_;
-    UINT desiredH = videoHeight_;
-    ComputeDesiredSharedTextureSizeLocked(desiredW, desiredH);
-
-    if (sharedFrameTex_ && sharedFrameSrv_ && sharedTexWidth_ == desiredW && sharedTexHeight_ == desiredH) {
+    if (sharedFrameTex_ && sharedFrameSrv_ &&
+        sharedTexWidth_ == width && sharedTexHeight_ == height && sharedTexFormat_ == format) {
         return true;
     }
 
@@ -392,15 +466,14 @@ bool MediaEnginePlayer::EnsureSharedFrameTextureLocked() {
     hasRenderedFrame_ = false;
 
     D3D11_TEXTURE2D_DESC texDesc{};
-    texDesc.Width = desiredW;
-    texDesc.Height = desiredH;
+    texDesc.Width = width;
+    texDesc.Height = height;
     texDesc.MipLevels = 1;
     texDesc.ArraySize = 1;
-    texDesc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    texDesc.Format = format;
     texDesc.SampleDesc.Count = 1;
-    texDesc.SampleDesc.Quality = 0;
     texDesc.Usage = D3D11_USAGE_DEFAULT;
-    texDesc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+    texDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
 
     HRESULT hr = d3dDevice_->CreateTexture2D(&texDesc, nullptr, &sharedFrameTex_);
     if (FAILED(hr) || !sharedFrameTex_) {
@@ -416,49 +489,9 @@ bool MediaEnginePlayer::EnsureSharedFrameTextureLocked() {
         return false;
     }
 
-    sharedTexWidth_ = desiredW;
-    sharedTexHeight_ = desiredH;
-    return true;
-}
-
-bool MediaEnginePlayer::CreateMediaEngine(std::wstring* outError) {
-    ComPtr<IMFMediaEngineClassFactory> factory;
-    HRESULT hr = ::CoCreateInstance(
-        CLSID_MFMediaEngineClassFactory,
-        nullptr,
-        CLSCTX_INPROC_SERVER,
-        IID_PPV_ARGS(&factory));
-    if (FAILED(hr)) {
-        if (outError) *outError = L"CoCreateInstance(CLSID_MFMediaEngineClassFactory) failed: " + FormatHResult(hr);
-        return false;
-    }
-
-    ComPtr<IMFAttributes> attrs;
-    hr = ::MFCreateAttributes(&attrs, 3);
-    if (FAILED(hr)) {
-        if (outError) *outError = L"MFCreateAttributes failed: " + FormatHResult(hr);
-        return false;
-    }
-
-    notifyCallback_.Attach(new MediaEngineNotifyImpl(this));
-    hr = attrs->SetUnknown(MF_MEDIA_ENGINE_CALLBACK, notifyCallback_.Get());
-    if (SUCCEEDED(hr)) {
-        hr = attrs->SetUnknown(MF_MEDIA_ENGINE_DXGI_MANAGER, dxgiDeviceManager_.Get());
-    }
-    if (SUCCEEDED(hr)) {
-        hr = attrs->SetUINT32(MF_MEDIA_ENGINE_VIDEO_OUTPUT_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM);
-    }
-    if (FAILED(hr)) {
-        if (outError) *outError = L"Failed to configure MediaEngine attributes: " + FormatHResult(hr);
-        return false;
-    }
-
-    hr = factory->CreateInstance(0, attrs.Get(), &mediaEngine_);
-    if (FAILED(hr)) {
-        if (outError) *outError = L"IMFMediaEngineClassFactory::CreateInstance failed: " + FormatHResult(hr);
-        return false;
-    }
-
+    sharedTexWidth_ = width;
+    sharedTexHeight_ = height;
+    sharedTexFormat_ = format;
     return true;
 }
 
@@ -476,7 +509,6 @@ void MediaEnginePlayer::ReleaseD3dDeviceResourcesLocked(bool clearOutputs) {
     sharedTexWidth_ = 0;
     sharedTexHeight_ = 0;
     hasRenderedFrame_ = false;
-    usedDirectPathLast_ = false;
     rasterizerState_.Reset();
     linearSampler_.Reset();
     blitCB_.Reset();
@@ -494,14 +526,8 @@ void MediaEnginePlayer::ReleaseD3dDeviceResourcesLocked(bool clearOutputs) {
 }
 
 void MediaEnginePlayer::RedrawCurrentFrameLocked() {
-    if (deviceLost_.load(std::memory_order_acquire)) {
-        return;
-    }
-    if (hasRenderedFrame_ && sharedFrameSrv_) {
+    if (!deviceLost_.load(std::memory_order_acquire) && hasRenderedFrame_ && sharedFrameSrv_) {
         BlitToAllTargetsLocked();
-    } else if (usedDirectPathLast_ && mediaReady_.load(std::memory_order_acquire) &&
-               outputs_.size() == 1 && !outputs_[0].occluded) {
-        static_cast<void>(TryDirectSingleTargetTransferLocked(outputs_[0]));
     }
 }
 
@@ -545,8 +571,8 @@ bool MediaEnginePlayer::UploadStaticPixelsLocked(UINT imgW, UINT imgH, const std
     videoHeight_ = imgH;
     sharedTexWidth_ = imgW;
     sharedTexHeight_ = imgH;
+    sharedTexFormat_ = DXGI_FORMAT_B8G8R8A8_UNORM;
     hasRenderedFrame_ = true;
-    usedDirectPathLast_ = false;
     return true;
 }
 
@@ -556,6 +582,7 @@ bool MediaEnginePlayer::RecoverLostDevice() {
         return false;
     }
 
+    sourceReader_.Reset();
     ReleaseD3dDeviceResourcesLocked(/*clearOutputs=*/false);
 
     std::wstring err;
@@ -581,6 +608,11 @@ bool MediaEnginePlayer::RecoverLostDevice() {
         std::vector<uint8_t> pixels;
         if (DecodeStillImageBgra(currentVideoPath_, std::max(3840u, maxW), iw, ih, pixels, nullptr) &&
             UploadStaticPixelsLocked(iw, ih, pixels)) {
+            RedrawCurrentFrameLocked();
+        }
+    } else if (!currentVideoPath_.empty() && OpenSourceReaderLocked(currentVideoPath_, nullptr)) {
+        LONGLONG dur = frameInterval100Ns_;
+        if (DecodeNextVideoFrameLocked(/*allowLoopSeek=*/false, dur) == DecodeStatus::Ok) {
             RedrawCurrentFrameLocked();
         }
     }
@@ -730,66 +762,47 @@ void MediaEnginePlayer::UpdateOutputOcclusion(const std::vector<std::wstring>& o
 
 bool MediaEnginePlayer::LoadSource(
     const std::wstring& videoPath,
-    bool muted,
-    double volume,
     bool fillModeCrop,
     bool startPlaying,
     std::wstring* outError) {
 
-    std::wstring url;
-    if (!ToFileUrl(videoPath, url)) {
-        url = videoPath;
-    }
-
     {
         std::lock_guard lock(engineMutex_);
-        if (!mediaEngine_) {
-            if (outError) *outError = L"MediaEngine is not initialized.";
+        if (!d3dDevice_) {
+            if (outError) *outError = L"D3D11 device is not initialized.";
             return false;
         }
 
         currentVideoPath_ = videoPath;
-        currentVolume_ = std::clamp(volume, 0.0, 1.0);
-        muted_.store(muted, std::memory_order_release);
         fillModeCrop_.store(fillModeCrop, std::memory_order_release);
         paused_.store(!startPlaying, std::memory_order_release);
         staticImageMode_.store(false, std::memory_order_release);
         mediaReady_.store(false, std::memory_order_release);
         mediaError_.store(false, std::memory_order_release);
-        prewarmFramePending_.store(!startPlaying, std::memory_order_release);
-        videoWidth_ = 0;
-        videoHeight_ = 0;
-        sharedTexWidth_ = 0;
-        sharedTexHeight_ = 0;
         hasRenderedFrame_ = false;
-        usedDirectPathLast_ = false;
         sharedFrameSrv_.Reset();
         sharedFrameTex_.Reset();
+        sharedTexWidth_ = 0;
+        sharedTexHeight_ = 0;
 
-        // Stop prior stream and set audio parameters BEFORE SetSource when reusing an existing MediaEngine.
-        mediaEngine_->Pause();
-        mediaEngine_->SetMuted(muted ? TRUE : FALSE);
-        mediaEngine_->SetVolume(muted ? 0.0 : currentVolume_);
-        mediaEngine_->SetLoop(TRUE);
-        mediaEngine_->SetAutoPlay(startPlaying ? TRUE : FALSE);
-
-        Bstr bstrUrl(url);
-        if (!bstrUrl) {
-            if (outError) *outError = L"Out of memory allocating BSTR.";
+        if (!OpenSourceReaderLocked(videoPath, outError)) {
+            mediaError_.store(true, std::memory_order_release);
             return false;
         }
 
-        const HRESULT hr = mediaEngine_->SetSource(bstrUrl.Get());
-        if (FAILED(hr)) {
-            if (outError) *outError = L"SetSource failed: " + FormatHResult(hr);
+        LONGLONG firstDur = frameInterval100Ns_;
+        const DecodeStatus firstStatus = DecodeNextVideoFrameLocked(/*allowLoopSeek=*/false, firstDur);
+        if (firstStatus != DecodeStatus::Ok || !hasRenderedFrame_) {
+            sourceReader_.Reset();
+            mediaError_.store(true, std::memory_order_release);
+            if (outError && outError->empty()) {
+                *outError = L"Video stream contains no decodable frames.";
+            }
             return false;
         }
 
-        if (startPlaying) {
-            mediaEngine_->Play();
-        } else {
-            mediaEngine_->Load();
-        }
+        mediaReady_.store(true, std::memory_order_release);
+        RedrawCurrentFrameLocked();
     }
 
     if (wakeEvent_) {
@@ -829,18 +842,16 @@ bool MediaEnginePlayer::LoadStillImage(
 
         staticImageMode_.store(true, std::memory_order_release);
         paused_.store(false, std::memory_order_release);
-        muted_.store(true, std::memory_order_release);
         fillModeCrop_.store(fillModeCrop, std::memory_order_release);
-        prewarmFramePending_.store(false, std::memory_order_release);
         mediaError_.store(false, std::memory_order_release);
         currentVideoPath_ = imagePath;
 
-        if (mediaEngine_) {
-            mediaEngine_->SetMuted(TRUE);
-            mediaEngine_->SetAutoPlay(FALSE);
-            mediaEngine_->Pause();
-            mediaEngine_->SetSource(nullptr);
-        }
+        sourceReader_.Reset();
+        rawFrameWidth_ = 0;
+        rawFrameHeight_ = 0;
+        apertureX_ = 0;
+        apertureY_ = 0;
+        cpuFrameStride_ = 0;
 
         if (!UploadStaticPixelsLocked(imgW, imgH, pixels)) {
             mediaReady_.store(false, std::memory_order_release);
@@ -864,24 +875,23 @@ void MediaEnginePlayer::ClearSource() {
     staticImageMode_.store(false, std::memory_order_release);
     mediaReady_.store(false, std::memory_order_release);
     mediaError_.store(false, std::memory_order_release);
-    prewarmFramePending_.store(false, std::memory_order_release);
 
     {
         std::lock_guard lock(engineMutex_);
         currentVideoPath_.clear();
         videoWidth_ = 0;
         videoHeight_ = 0;
+        rawFrameWidth_ = 0;
+        rawFrameHeight_ = 0;
+        apertureX_ = 0;
+        apertureY_ = 0;
+        cpuFrameStride_ = 0;
         sharedTexWidth_ = 0;
         sharedTexHeight_ = 0;
         hasRenderedFrame_ = false;
-        usedDirectPathLast_ = false;
         sharedFrameSrv_.Reset();
         sharedFrameTex_.Reset();
-        if (mediaEngine_) {
-            mediaEngine_->SetAutoPlay(FALSE);
-            mediaEngine_->Pause();
-            mediaEngine_->SetSource(nullptr);
-        }
+        sourceReader_.Reset();
     }
 
     if (wakeEvent_) {
@@ -895,31 +905,8 @@ void MediaEnginePlayer::SetPaused(bool paused) {
         return;
     }
 
-    {
-        std::lock_guard lock(engineMutex_);
-        if (mediaEngine_) {
-            mediaEngine_->SetAutoPlay(!paused ? TRUE : FALSE);
-            if (paused) {
-                mediaEngine_->Pause();
-            } else {
-                prewarmFramePending_.store(false, std::memory_order_release);
-                mediaEngine_->Play();
-            }
-        }
-    }
-
-    if (wakeEvent_) {
+    if (!paused && wakeEvent_) {
         ::SetEvent(wakeEvent_);
-    }
-}
-
-void MediaEnginePlayer::SetMuted(bool muted, double volume) {
-    muted_.store(muted, std::memory_order_release);
-    std::lock_guard lock(engineMutex_);
-    currentVolume_ = std::clamp(volume, 0.0, 1.0);
-    if (mediaEngine_) {
-        mediaEngine_->SetMuted(muted ? TRUE : FALSE);
-        mediaEngine_->SetVolume(muted ? 0.0 : currentVolume_);
     }
 }
 
@@ -937,190 +924,207 @@ void MediaEnginePlayer::SetFillModeCrop(bool crop) {
     }
 }
 
-void MediaEnginePlayer::OnMediaEngineEvent(DWORD event) {
-    switch (event) {
-        case MF_MEDIA_ENGINE_EVENT_LOADEDMETADATA:
-        case MF_MEDIA_ENGINE_EVENT_FORMATCHANGE:
-        case MF_MEDIA_ENGINE_EVENT_CANPLAY:
-        case MF_MEDIA_ENGINE_EVENT_FIRSTFRAMEREADY:
-        case MF_MEDIA_ENGINE_EVENT_PLAYING:
-            mediaError_.store(false, std::memory_order_release);
-            mediaReady_.store(true, std::memory_order_release);
-            if (wakeEvent_) {
-                ::SetEvent(wakeEvent_);
-            }
-            break;
-        case MF_MEDIA_ENGINE_EVENT_ERROR:
-            mediaReady_.store(false, std::memory_order_release);
-            mediaError_.store(true, std::memory_order_release);
-            if (wakeEvent_) {
-                ::SetEvent(wakeEvent_);
-            }
-            break;
-        default:
-            break;
+void MediaEnginePlayer::RedrawIfStatic() {
+    if (!staticImageMode_.load(std::memory_order_acquire)) {
+        return;
     }
+    std::lock_guard lock(engineMutex_);
+    RedrawCurrentFrameLocked();
 }
 
-MFVideoNormalizedRect MediaEnginePlayer::ComputeCropUvRect(
+MediaEnginePlayer::UvRect MediaEnginePlayer::ComputeCropUvRect(
     UINT videoW,
     UINT videoH,
     UINT targetW,
     UINT targetH) noexcept {
 
     if (videoW == 0 || videoH == 0 || targetW == 0 || targetH == 0) {
-        return MFVideoNormalizedRect{0.0f, 0.0f, 1.0f, 1.0f};
+        return UvRect{0.0f, 0.0f, 1.0f, 1.0f};
     }
 
     const double videoAspect = static_cast<double>(videoW) / static_cast<double>(videoH);
     const double targetAspect = static_cast<double>(targetW) / static_cast<double>(targetH);
     if (std::abs(videoAspect - targetAspect) < 1e-4) {
-        return MFVideoNormalizedRect{0.0f, 0.0f, 1.0f, 1.0f};
+        return UvRect{0.0f, 0.0f, 1.0f, 1.0f};
     }
 
     if (videoAspect > targetAspect) {
         const float visible = static_cast<float>(targetAspect / videoAspect);
         const float margin = (1.0f - visible) * 0.5f;
-        return MFVideoNormalizedRect{margin, 0.0f, 1.0f - margin, 1.0f};
+        return UvRect{margin, 0.0f, 1.0f - margin, 1.0f};
     }
 
     const float visible = static_cast<float>(videoAspect / targetAspect);
     const float margin = (1.0f - visible) * 0.5f;
-    return MFVideoNormalizedRect{0.0f, margin, 1.0f, 1.0f - margin};
+    return UvRect{0.0f, margin, 1.0f, 1.0f - margin};
 }
 
-bool MediaEnginePlayer::TryDirectSingleTargetTransferLocked(OutputTarget& target) {
-    if (!mediaEngine_ || !target.swapChain || target.width == 0 || target.height == 0) {
+bool MediaEnginePlayer::UploadSampleLocked(IMFSample* sample) {
+    if (!sample || !d3dDevice_ || !d3dContext_) {
         return false;
     }
 
-    ComPtr<ID3D11Texture2D> backBuffer;
-    HRESULT hr = target.swapChain->GetBuffer(0, IID_PPV_ARGS(&backBuffer));
-    if (FAILED(hr) || !backBuffer) {
-        if (IsDeviceRemovedHr(hr)) {
-            deviceLost_.store(true, std::memory_order_release);
-        }
+    ComPtr<IMFMediaBuffer> buf;
+    if (FAILED(sample->GetBufferByIndex(0, &buf)) || !buf) {
         return false;
     }
 
-    const bool cropMode = fillModeCrop_.load(std::memory_order_acquire);
-    const MFVideoNormalizedRect srcRect = cropMode
-        ? ComputeCropUvRect(videoWidth_, videoHeight_, target.width, target.height)
-        : MFVideoNormalizedRect{0.0f, 0.0f, 1.0f, 1.0f};
-
-    RECT dstRect{0, 0, static_cast<LONG>(target.width), static_cast<LONG>(target.height)};
-    if (!cropMode && videoWidth_ > 0 && videoHeight_ > 0) {
-        if (target.rtv) {
-            static constexpr float kBlack[4] = {0.0f, 0.0f, 0.0f, 1.0f};
-            d3dContext_->ClearRenderTargetView(target.rtv.Get(), kBlack);
-        }
-        const double videoAspect = static_cast<double>(videoWidth_) / static_cast<double>(videoHeight_);
-        const double targetAspect = static_cast<double>(target.width) / static_cast<double>(target.height);
-        if (videoAspect > targetAspect) {
-            const LONG fitH = static_cast<LONG>(std::round(static_cast<double>(target.width) / videoAspect));
-            const LONG y0 = (static_cast<LONG>(target.height) - fitH) / 2;
-            dstRect = RECT{0, y0, static_cast<LONG>(target.width), y0 + fitH};
-        } else if (videoAspect < targetAspect) {
-            const LONG fitW = static_cast<LONG>(std::round(static_cast<double>(target.height) * videoAspect));
-            const LONG x0 = (static_cast<LONG>(target.width) - fitW) / 2;
-            dstRect = RECT{x0, 0, x0 + fitW, static_cast<LONG>(target.height)};
+    ComPtr<IMFDXGIBuffer> dxgiBuf;
+    if (SUCCEEDED(buf.As(&dxgiBuf)) && dxgiBuf) {
+        UINT subIdx = 0;
+        dxgiBuf->GetSubresourceIndex(&subIdx);
+        ComPtr<ID3D11Texture2D> srcTex;
+        if (SUCCEEDED(dxgiBuf->GetResource(IID_PPV_ARGS(&srcTex))) && srcTex) {
+            D3D11_TEXTURE2D_DESC srcDesc{};
+            srcTex->GetDesc(&srcDesc);
+            const UINT copyW = (videoWidth_ > 0 && videoWidth_ <= srcDesc.Width) ? videoWidth_ : srcDesc.Width;
+            const UINT copyH = (videoHeight_ > 0 && videoHeight_ <= srcDesc.Height) ? videoHeight_ : srcDesc.Height;
+            const UINT copyX = (apertureX_ + copyW <= srcDesc.Width) ? apertureX_ : 0u;
+            const UINT copyY = (apertureY_ + copyH <= srcDesc.Height) ? apertureY_ : 0u;
+            const DXGI_FORMAT fmt = (srcDesc.Format != DXGI_FORMAT_UNKNOWN) ? srcDesc.Format : sharedTexFormat_;
+            if (!EnsureVideoSharedTextureLocked(copyW, copyH, fmt)) {
+                return false;
+            }
+            const D3D11_BOX box{copyX, copyY, 0, copyX + copyW, copyY + copyH, 1};
+            d3dContext_->CopySubresourceRegion(sharedFrameTex_.Get(), 0, 0, 0, 0, srcTex.Get(), subIdx, &box);
+            videoWidth_ = copyW;
+            videoHeight_ = copyH;
+            hasRenderedFrame_ = true;
+            return true;
         }
     }
 
-    const MFARGB borderColor{0, 0, 0, 255};
-    hr = mediaEngine_->TransferVideoFrame(backBuffer.Get(), &srcRect, &dstRect, &borderColor);
-    if (IsDeviceRemovedHr(hr)) {
-        deviceLost_.store(true, std::memory_order_release);
+    const UINT copyW = (videoWidth_ > 0 && videoWidth_ <= rawFrameWidth_) ? videoWidth_ : rawFrameWidth_;
+    const UINT copyH = (videoHeight_ > 0 && videoHeight_ <= rawFrameHeight_) ? videoHeight_ : rawFrameHeight_;
+    if (copyW == 0 || copyH == 0) {
         return false;
     }
-    if (FAILED(hr)) {
+    const UINT copyX = (apertureX_ + copyW <= rawFrameWidth_) ? apertureX_ : 0u;
+    const UINT copyY = (apertureY_ + copyH <= rawFrameHeight_) ? apertureY_ : 0u;
+    if (!EnsureVideoSharedTextureLocked(copyW, copyH, sharedTexFormat_)) {
         return false;
     }
 
-    hr = target.swapChain->Present(0, 0);
-    if (IsDeviceRemovedHr(hr)) {
-        deviceLost_.store(true, std::memory_order_release);
+    BYTE* data = nullptr;
+    LONG stride = cpuFrameStride_ != 0 ? cpuFrameStride_ : static_cast<LONG>(rawFrameWidth_ * 4);
+    DWORD maxLen = 0;
+    DWORD curLen = 0;
+
+    ComPtr<IMF2DBuffer> buf2d;
+    bool locked2d = false;
+    bool locked1d = false;
+    if (SUCCEEDED(buf.As(&buf2d)) && buf2d && SUCCEEDED(buf2d->Lock2D(&data, &stride))) {
+        locked2d = true;
+    } else if (SUCCEEDED(buf->Lock(&data, &maxLen, &curLen))) {
+        locked1d = true;
     }
-    return true;
+
+    bool ok = false;
+    if (data && (locked2d || locked1d)) {
+        const LONG absStride = stride >= 0 ? stride : -stride;
+        if (locked2d || curLen >= static_cast<DWORD>(absStride) * rawFrameHeight_) {
+            if (stride >= 0) {
+                const BYTE* topLeft = data + static_cast<size_t>(copyY) * static_cast<size_t>(stride) +
+                                      static_cast<size_t>(copyX) * 4;
+                d3dContext_->UpdateSubresource(
+                    sharedFrameTex_.Get(), 0, nullptr, topLeft, static_cast<UINT>(stride), 0);
+                ok = true;
+            } else {
+                const size_t rowBytes = static_cast<size_t>(copyW) * 4;
+                std::vector<uint8_t> flipped(rowBytes * copyH);
+                const BYTE* bottomStart = data + static_cast<size_t>(rawFrameHeight_ - 1) * static_cast<size_t>(absStride);
+                for (UINT y = 0; y < copyH; ++y) {
+                    const BYTE* srcRow = bottomStart - static_cast<size_t>(copyY + y) * static_cast<size_t>(absStride) +
+                                         static_cast<size_t>(copyX) * 4;
+                    std::memcpy(flipped.data() + static_cast<size_t>(y) * rowBytes, srcRow, rowBytes);
+                }
+                d3dContext_->UpdateSubresource(
+                    sharedFrameTex_.Get(), 0, nullptr, flipped.data(), static_cast<UINT>(rowBytes), 0);
+                ok = true;
+            }
+        }
+    }
+
+    if (locked2d) {
+        buf2d->Unlock2D();
+    } else if (locked1d) {
+        buf->Unlock();
+    }
+
+    if (ok) {
+        videoWidth_ = copyW;
+        videoHeight_ = copyH;
+        hasRenderedFrame_ = true;
+    }
+    return ok;
 }
 
-void MediaEnginePlayer::CaptureFrameAndBlitAllLocked() {
-    if (!mediaEngine_ || outputs_.empty()) {
-        return;
+MediaEnginePlayer::DecodeStatus MediaEnginePlayer::DecodeNextVideoFrameLocked(
+    bool allowLoopSeek,
+    LONGLONG& outDuration100Ns) {
+
+    if (!sourceReader_) {
+        return DecodeStatus::Error;
     }
 
-    DWORD vw = 0;
-    DWORD vh = 0;
-    if (SUCCEEDED(mediaEngine_->GetNativeVideoSize(&vw, &vh)) && vw > 0 && vh > 0) {
-        if (vw != videoWidth_ || vh != videoHeight_) {
-            videoWidth_ = vw;
-            videoHeight_ = vh;
-            sharedFrameSrv_.Reset();
-            sharedFrameTex_.Reset();
-            sharedTexWidth_ = 0;
-            sharedTexHeight_ = 0;
-            hasRenderedFrame_ = false;
+    const DWORD kVideoStream = static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM);
+    for (int attempt = 0; attempt < 4; ++attempt) {
+        DWORD streamIdx = 0;
+        DWORD flags = 0;
+        LONGLONG sampleTs = 0;
+        ComPtr<IMFSample> sample;
+        HRESULT hr = E_FAIL;
+        DWORD readSeh = 0;
+        if (!RunWithSehGuard([&]() noexcept {
+                hr = sourceReader_->ReadSample(kVideoStream, 0, &streamIdx, &flags, &sampleTs, sample.GetAddressOf());
+            }, &readSeh)) {
+            LogNonFatalDiagnostic(L"MF_PLAYER_READ", L"Decoder SEH fault in ReadSample");
+            return DecodeStatus::Error;
         }
-    }
-
-    // Zero-3D Direct Fast Path: when rendering 1 monitor, write directly into the SwapChain
-    // backbuffer without allocating sharedFrameTex_ or invoking the 3D shader pass.
-    const bool allowDirectFastPath =
-        outputs_.size() == 1 &&
-        !outputs_[0].occluded &&
-        outputs_[0].swapChain;
-
-    if (allowDirectFastPath) {
-        sharedFrameSrv_.Reset();
-        sharedFrameTex_.Reset();
-        sharedTexWidth_ = 0;
-        sharedTexHeight_ = 0;
-        hasRenderedFrame_ = false;
-        if (TryDirectSingleTargetTransferLocked(outputs_[0])) {
-            usedDirectPathLast_ = true;
-            return;
+        if (FAILED(hr) || (flags & MF_SOURCE_READERF_ERROR)) {
+            if (IsDeviceRemovedHr(hr)) {
+                deviceLost_.store(true, std::memory_order_release);
+            }
+            return DecodeStatus::Error;
         }
-    }
 
-    bool anyDrawableSwapChain = false;
-    for (auto& target : outputs_) {
-        if (target.occluded) {
+        if (flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED) {
+            RefreshReaderMediaTypeLocked(/*readNativeAperture=*/false);
+        }
+
+        if ((flags & MF_SOURCE_READERF_ENDOFSTREAM) && !sample) {
+            if (!allowLoopSeek) {
+                return DecodeStatus::EndOfStream;
+            }
+            PROPVARIANT pos{};
+            ::PropVariantInit(&pos);
+            pos.vt = VT_I8;
+            pos.hVal.QuadPart = 0;
+            const HRESULT seekHr = sourceReader_->SetCurrentPosition(GUID_NULL, pos);
+            ::PropVariantClear(&pos);
+            if (FAILED(seekHr)) {
+                return DecodeStatus::Error;
+            }
+            return DecodeNextVideoFrameLocked(/*allowLoopSeek=*/false, outDuration100Ns);
+        }
+
+        if (!sample) {
             continue;
         }
-        if (!target.swapChain) {
-            static_cast<void>(CreateTargetSwapChainLocked(target));
+
+        LONGLONG dur = 0;
+        if (FAILED(sample->GetSampleDuration(&dur)) || dur <= 0) {
+            dur = frameInterval100Ns_;
         }
-        if (target.swapChain) {
-            anyDrawableSwapChain = true;
+        outDuration100Ns = std::max(kMinFrameInterval100Ns, dur);
+
+        if (!UploadSampleLocked(sample.Get())) {
+            return DecodeStatus::Error;
         }
-    }
-    if (!anyDrawableSwapChain) {
-        return;
+        return DecodeStatus::Ok;
     }
 
-    usedDirectPathLast_ = false;
-    if (!EnsureSharedFrameTextureLocked()) {
-        return;
-    }
-
-    // Transfer decoded video frame ONCE into the scaled VRAM shared texture.
-    const MFVideoNormalizedRect fullSrc{0.0f, 0.0f, 1.0f, 1.0f};
-    const RECT dstRect{0, 0, static_cast<LONG>(sharedTexWidth_), static_cast<LONG>(sharedTexHeight_)};
-    const MFARGB borderColor{0, 0, 0, 255};
-
-    const HRESULT hr = mediaEngine_->TransferVideoFrame(sharedFrameTex_.Get(), &fullSrc, &dstRect, &borderColor);
-    if (IsDeviceRemovedHr(hr)) {
-        sharedFrameSrv_.Reset();
-        sharedFrameTex_.Reset();
-        deviceLost_.store(true, std::memory_order_release);
-        return;
-    }
-    if (FAILED(hr)) {
-        return;
-    }
-
-    hasRenderedFrame_ = true;
-    BlitToAllTargetsLocked();
+    return DecodeStatus::NoFrame;
 }
 
 void MediaEnginePlayer::BlitToAllTargetsLocked() {
@@ -1155,7 +1159,7 @@ void MediaEnginePlayer::BlitToSingleTargetLocked(OutputTarget& target) {
     }
 
     const bool cropMode = fillModeCrop_.load(std::memory_order_acquire);
-    MFVideoNormalizedRect uv{0.0f, 0.0f, 1.0f, 1.0f};
+    UvRect uv{0.0f, 0.0f, 1.0f, 1.0f};
 
     D3D11_VIEWPORT vp{};
     vp.TopLeftX = 0.0f;
@@ -1196,113 +1200,113 @@ void MediaEnginePlayer::BlitToSingleTargetLocked(OutputTarget& target) {
 }
 
 void MediaEnginePlayer::RenderThreadMain() {
-    ComInitializer comInit(COINIT_MULTITHREADED);
+    try {
+        ComInitializer comInit(COINIT_MULTITHREADED);
 
-    LARGE_INTEGER qpcFreq{};
-    ::QueryPerformanceFrequency(&qpcFreq);
-    LARGE_INTEGER lastFrameQpc{};
+        LARGE_INTEGER qpcFreq{};
+        ::QueryPerformanceFrequency(&qpcFreq);
+        LONGLONG nextDueQpc = 0;
 
-    while (!stopRequested_.load(std::memory_order_acquire)) {
-        if (deviceLost_.load(std::memory_order_acquire)) {
-            if (!RecoverLostDevice()) {
-                ::WaitForSingleObject(wakeEvent_, 250);
-                continue;
-            }
-        }
-
-        const bool isPaused = paused_.load(std::memory_order_acquire);
-        const bool isStatic = staticImageMode_.load(std::memory_order_acquire);
-        const bool isReady = mediaReady_.load(std::memory_order_acquire);
-        const bool isErrored = mediaError_.load(std::memory_order_acquire);
-
-        if (isPaused || isStatic || !isReady || isErrored) {
-            if (!isStatic && isPaused && prewarmFramePending_.load(std::memory_order_acquire) && isReady && !isErrored) {
-                std::lock_guard lock(engineMutex_);
-                LONGLONG pts = 0;
-                if (mediaEngine_ && mediaEngine_->OnVideoStreamTick(&pts) == S_OK) {
-                    CaptureFrameAndBlitAllLocked();
-                    prewarmFramePending_.store(false, std::memory_order_release);
-                }
-            }
-            lastFrameQpc.QuadPart = 0;
-            ::WaitForSingleObject(wakeEvent_, INFINITE);
-            continue;
-        }
-
-        // Pre-sleep until shortly before the next 60 FPS frame deadline to avoid 144Hz+ VBlank spin.
-        constexpr double kTargetFrameMs = 1000.0 / static_cast<double>(kMaxRenderFps);
-        if (lastFrameQpc.QuadPart != 0 && qpcFreq.QuadPart > 0) {
-            LARGE_INTEGER preQpc{};
-            ::QueryPerformanceCounter(&preQpc);
-            const double elapsedMs =
-                static_cast<double>(preQpc.QuadPart - lastFrameQpc.QuadPart) * 1000.0 /
-                static_cast<double>(qpcFreq.QuadPart);
-            if (elapsedMs + 8.0 < kTargetFrameMs) {
-                const DWORD sleepMs = static_cast<DWORD>(kTargetFrameMs - elapsedMs - 6.0);
-                if (sleepMs > 0) {
-                    ::WaitForSingleObject(wakeEvent_, sleepMs);
-                    if (stopRequested_.load(std::memory_order_acquire) || paused_.load(std::memory_order_acquire)) {
-                        continue;
-                    }
-                }
-            }
-        }
-
-        bool vblankWaited = false;
-        if (primaryOutput_) {
-            LARGE_INTEGER vbStart{};
-            ::QueryPerformanceCounter(&vbStart);
-            if (SUCCEEDED(primaryOutput_->WaitForVBlank())) {
-                LARGE_INTEGER vbEnd{};
-                ::QueryPerformanceCounter(&vbEnd);
-                const double vbMs = qpcFreq.QuadPart > 0
-                    ? static_cast<double>(vbEnd.QuadPart - vbStart.QuadPart) * 1000.0 /
-                      static_cast<double>(qpcFreq.QuadPart)
-                    : 0.0;
-                // Check with QPC (>= 0.5ms) so 144Hz 6.9ms VBlank isn't misread as <2ms under 15.6ms GetTickCount64.
-                vblankWaited = (vbMs >= 0.5);
-            }
-        }
-        if (!vblankWaited) {
-            ::WaitForSingleObject(wakeEvent_, 16);
-        }
-
-        if (stopRequested_.load(std::memory_order_acquire) || paused_.load(std::memory_order_acquire)) {
-            continue;
-        }
-
-        // VBlank-aligned 60 FPS cap skips redundant MF/GPU ticks on high-refresh displays.
-        LARGE_INTEGER nowQpc{};
-        if (qpcFreq.QuadPart > 0) {
-            ::QueryPerformanceCounter(&nowQpc);
-            if (lastFrameQpc.QuadPart != 0) {
-                const double elapsedMs =
-                    static_cast<double>(nowQpc.QuadPart - lastFrameQpc.QuadPart) * 1000.0 /
-                    static_cast<double>(qpcFreq.QuadPart);
-                if (elapsedMs < (kTargetFrameMs - 4.0)) {
+        while (!stopRequested_.load(std::memory_order_acquire)) {
+            if (deviceLost_.load(std::memory_order_acquire)) {
+                if (!RecoverLostDevice()) {
+                    ::WaitForSingleObject(wakeEvent_, 250);
                     continue;
                 }
+                nextDueQpc = 0;
+            }
+
+            const bool isPaused = paused_.load(std::memory_order_acquire);
+            const bool isStatic = staticImageMode_.load(std::memory_order_acquire);
+            const bool isReady = mediaReady_.load(std::memory_order_acquire);
+            const bool isErrored = mediaError_.load(std::memory_order_acquire);
+
+            if (isPaused || isStatic || !isReady || isErrored) {
+                nextDueQpc = 0;
+                ::WaitForSingleObject(wakeEvent_, INFINITE);
+                continue;
+            }
+
+            LARGE_INTEGER nowQpc{};
+            ::QueryPerformanceCounter(&nowQpc);
+            if (qpcFreq.QuadPart > 0) {
+                if (nextDueQpc == 0 || (nowQpc.QuadPart - nextDueQpc) > (qpcFreq.QuadPart / 10)) {
+                    nextDueQpc = nowQpc.QuadPart;
+                }
+
+                const LONGLONG toleranceQpc = qpcFreq.QuadPart / 2000;  // 0.5 ms
+                while (nowQpc.QuadPart + toleranceQpc < nextDueQpc) {
+                    const double remainMs =
+                        static_cast<double>(nextDueQpc - nowQpc.QuadPart) * 1000.0 /
+                        static_cast<double>(qpcFreq.QuadPart);
+                    if (remainMs > 12.0) {
+                        const DWORD sleepMs = static_cast<DWORD>(remainMs - 8.0);
+                        ::WaitForSingleObject(wakeEvent_, sleepMs);
+                    } else {
+                        bool vblankWaited = false;
+                        if (primaryOutput_) {
+                            LARGE_INTEGER vbStart{};
+                            ::QueryPerformanceCounter(&vbStart);
+                            if (SUCCEEDED(primaryOutput_->WaitForVBlank())) {
+                                LARGE_INTEGER vbEnd{};
+                                ::QueryPerformanceCounter(&vbEnd);
+                                const double vbMs =
+                                    static_cast<double>(vbEnd.QuadPart - vbStart.QuadPart) * 1000.0 /
+                                    static_cast<double>(qpcFreq.QuadPart);
+                                vblankWaited = (vbMs >= 0.5);
+                            }
+                        }
+                        if (!vblankWaited) {
+                            ::WaitForSingleObject(wakeEvent_, std::max<DWORD>(1u, static_cast<DWORD>(remainMs)));
+                        }
+                    }
+
+                    if (stopRequested_.load(std::memory_order_acquire) ||
+                        paused_.load(std::memory_order_acquire) ||
+                        staticImageMode_.load(std::memory_order_acquire)) {
+                        break;
+                    }
+                    ::QueryPerformanceCounter(&nowQpc);
+                }
+            }
+
+            if (stopRequested_.load(std::memory_order_acquire) ||
+                paused_.load(std::memory_order_acquire) ||
+                staticImageMode_.load(std::memory_order_acquire)) {
+                nextDueQpc = 0;
+                continue;
+            }
+
+            LONGLONG frameDur100Ns = frameInterval100Ns_;
+            DecodeStatus status = DecodeStatus::NoFrame;
+            {
+                std::lock_guard lock(engineMutex_);
+                if (!sourceReader_ || outputs_.empty() ||
+                    paused_.load(std::memory_order_acquire) ||
+                    staticImageMode_.load(std::memory_order_acquire)) {
+                    continue;
+                }
+                status = DecodeNextVideoFrameLocked(/*allowLoopSeek=*/true, frameDur100Ns);
+                if (status == DecodeStatus::Ok) {
+                    BlitToAllTargetsLocked();
+                }
+            }
+
+            if (status == DecodeStatus::Error) {
+                mediaError_.store(true, std::memory_order_release);
+                nextDueQpc = 0;
+            } else if (status == DecodeStatus::Ok && qpcFreq.QuadPart > 0) {
+                const LONGLONG clampedDur = std::max(kMinFrameInterval100Ns, frameDur100Ns);
+                const LONGLONG stepQpc = std::max<LONGLONG>(1, (clampedDur * qpcFreq.QuadPart) / 10000000LL);
+                nextDueQpc += stepQpc;
             }
         }
-
-        std::lock_guard lock(engineMutex_);
-        if (!mediaEngine_ || outputs_.empty()) {
-            continue;
-        }
-
-        LONGLONG pts = 0;
-        const HRESULT tickHr = mediaEngine_->OnVideoStreamTick(&pts);
-        if (tickHr == S_OK) {
-            CaptureFrameAndBlitAllLocked();
-            if (nowQpc.QuadPart == 0 && qpcFreq.QuadPart > 0) {
-                ::QueryPerformanceCounter(&nowQpc);
-            }
-            lastFrameQpc = nowQpc;
-        } else if (mediaEngine_->IsEnded()) {
-            mediaEngine_->SetCurrentTime(0.0);
-            mediaEngine_->Play();
-            lastFrameQpc.QuadPart = 0;
-        }
+    } catch (const std::exception& ex) {
+        LogNonFatalDiagnostic(L"RENDER_THREAD", Utf8ToWide(ex.what()).c_str());
+        mediaError_.store(true, std::memory_order_release);
+    } catch (...) {
+        LogNonFatalDiagnostic(L"RENDER_THREAD", L"Unhandled C++ exception in RenderThreadMain");
+        mediaError_.store(true, std::memory_order_release);
     }
 }
 
